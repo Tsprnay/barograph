@@ -1,0 +1,84 @@
+# Barograph
+
+CPU, memory, disk, network and GPU graphs right on the Windows taskbar.
+
+![Graphs on the taskbar](docs/images/strip.png)
+
+For 64-bit Windows 11. One small exe, no installer and no runtime to install. The graphs sit inside
+the taskbar itself and make room for your app buttons and other taskbar widgets.
+
+## Features
+
+- **Pick your graphs**: CPU, memory, disk, network (both directions or one) and GPU,
+  in any combination.
+- **Four styles**, in color or monochrome:
+
+  ![Styles](docs/images/styles.png)
+
+- **Four views**, from graph with numbers to numbers only:
+
+  ![Views](docs/images/views.png)
+
+- **Details on hover**: a larger graph with exact numbers.
+
+  ![Hover card](docs/images/card.png)
+
+- **Every monitor**: shown on all taskbars, and each can be switched off on its own.
+- **Adapts by itself** to display scale, taskbar height and free space. When app buttons
+  need room, the graphs get more compact.
+- **English and Russian**, following the Windows language or set by hand.
+
+## Install
+
+1. Download `Barograph.exe` from the
+   [latest release](../../releases/latest) and put it in a folder where it can stay.
+2. Run it. The graphs appear next to the tray.
+3. To start it with Windows, right-click the graphs and tick **Start with Windows**.
+
+The exe is not code-signed, so Windows may show a SmartScreen warning on first start.
+
+## Use
+
+![Menu](docs/images/menu.png)
+
+| Action | Result |
+|---|---|
+| Right-click | Menu with all settings |
+| Click | Opens Task Manager |
+| Drag | Moves the graphs along the taskbar |
+| Hover | Shows details |
+
+## Light on resources
+
+With three graphs on two monitors it was measured at about 0.35% of one CPU core and 4 MB
+of private memory (28-thread desktop). Counters you don't show are not read, and nothing is
+drawn under a full-screen game.
+
+## Test builds
+
+Each change on the `dev` branch is published as a pre-release on the
+[releases page](../../releases). These builds are newer, but may be unstable.
+
+## Build
+
+You need [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain.
+
+```
+cargo build --release
+```
+
+The exe is `target/release/barograph.exe`. Settings are stored in the registry under
+`HKCU\Software\Barograph`.
+
+## Uninstall
+
+Untick **Start with Windows**, choose **Exit**, then delete the exe and the registry key
+above.
+
+## License
+
+Copyright (C) 2026 Tsprnay. [GPL-3.0](LICENSE) or later: you may use, change and share
+Barograph, but versions you share must stay open source under the same license.
+
+Additional term under section 7(b): copies and modified versions must keep the credit to
+the original author, Tsprnay, in their documentation.

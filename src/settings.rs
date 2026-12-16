@@ -1,0 +1,323 @@
+//! User settings, stored as DWORDs under HKCU\Software\Barograph.
+
+use crate::lang::tr;
+use crate::util::wide;
+use std::collections::HashMap;
+use windows_sys::Win32::System::Registry::*;
+
+const KEY: &str = r"Software\Barograph";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Barograph";
+
+/// One tile on the strip. The order here is the order on the taskbar.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Metric {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Download,
+    Upload,
+    Gpu,
+}
+
+impl Metric {
+    pub const ALL: [Metric; 7] = [
+        Metric::Cpu,
+        Metric::Memory,
+        Metric::Disk,
+        Metric::Network,
+        Metric::Download,
+        Metric::Upload,
+        Metric::Gpu,
+    ];
+
+    pub fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+
+    /// Name in the menu and on the hover card.
+    pub fn title(self) -> &'static str {
+        match self {
+            Metric::Cpu => tr("CPU", "ЦП"),
+            Metric::Memory => tr("Memory", "Память"),
+            Metric::Disk => tr("Disk", "Диск"),
+            Metric::Network => tr("Network (receive + send)", "Сеть (приём + отдача)"),
+            Metric::Download => tr("Network: receive", "Сеть: приём"),
+            Metric::Upload => tr("Network: send", "Сеть: отдача"),
+            Metric::Gpu => tr("GPU", "Графический процессор"),
+        }
+    }
+
+    /// Short caption drawn next to the graph.
+    pub fn caption(self) -> &'static str {
+        match self {
+            Metric::Cpu => tr("CPU", "ЦП"),
+            Metric::Memory => tr("RAM", "ОЗУ"),
+            Metric::Disk => tr("Disk", "Диск"),
+            Metric::Network => tr("Network", "Сеть"),
+            Metric::Download => tr("Receive", "Приём"),
+            Metric::Upload => tr("Send", "Отдача"),
+            Metric::Gpu => "GPU",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Display {
+    /// Graph with caption and value to its right.
+    GraphAndValue = 0,
+    /// Value drawn on top of the graph.
+    ValueOnGraph = 1,
+    GraphOnly = 2,
+    ValueOnly = 3,
+}
+
+impl Display {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Display::ValueOnGraph,
+            2 => Display::GraphOnly,
+            3 => Display::ValueOnly,
+            _ => Display::GraphAndValue,
+        }
+    }
+}
+
+/// Settings of one monitor. A monitor never seen before starts with the strip shown.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct MonitorSettings {
+    pub hidden: bool,
+    /// Distance (in 96-DPI pixels) the user dragged the strip away from the tray.
+    pub offset: i32,
+    /// Room (96-DPI pixels) kept free next to the tray for other apps' widgets.
+    pub reserve: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub metrics: u32,
+    pub display: Display,
+    /// 0 narrow, 1 medium, 2 wide.
+    pub graph_size: u32,
+    pub interval_ms: u32,
+    /// Points visible on a graph (one per update).
+    pub history: u32,
+    /// render::Kind as a number.
+    pub style: u32,
+    /// Task Manager colours, otherwise the taskbar text colour.
+    pub colored: bool,
+    /// Faint plate behind the strip.
+    pub plate: bool,
+    pub bits: bool,
+    /// By monitor id, filled as monitors are seen.
+    monitors: HashMap<String, MonitorSettings>,
+    /// lang::AUTO, ENGLISH or RUSSIAN.
+    pub language: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            metrics: Metric::Cpu.bit() | Metric::Memory.bit() | Metric::Network.bit(),
+            display: Display::GraphAndValue,
+            graph_size: 1,
+            interval_ms: 1000,
+            history: 60,
+            style: 0,
+            colored: true,
+            plate: false,
+            bits: false,
+            monitors: HashMap::new(),
+            language: crate::lang::AUTO,
+        }
+    }
+}
+
+fn get(name: &str) -> Option<u32> {
+    get_in(KEY, name)
+}
+
+fn set(name: &str, v: u32) {
+    set_in(KEY, name, v);
+}
+
+/// Monitor ids contain backslashes, which would split the key.
+fn monitor_key(id: &str) -> String {
+    format!(r"{KEY}\Monitors\{}", id.replace('\\', "|"))
+}
+
+fn load_monitor(id: &str) -> MonitorSettings {
+    let key = monitor_key(id);
+    let distance = |n: &str| get_in(&key, n).unwrap_or(0).min(4000) as i32;
+    MonitorSettings {
+        hidden: get_in(&key, "Hidden").unwrap_or(0) != 0,
+        offset: distance("Offset"),
+        reserve: distance("Reserve"),
+    }
+}
+
+fn get_in(key: &str, name: &str) -> Option<u32> {
+    let key = wide(key);
+    let name = wide(name);
+    let mut data = 0u32;
+    let mut size = 4u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut _,
+            &mut size,
+        )
+    };
+    (r == 0).then_some(data)
+}
+
+fn set_in(key: &str, name: &str, v: u32) {
+    let key = wide(key);
+    let name = wide(name);
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_DWORD,
+            &v as *const u32 as *const _,
+            4,
+        );
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let d = Settings::default();
+        let b = |n: &str, def: bool| get(n).map(|v| v != 0).unwrap_or(def);
+        let mut s = Settings {
+            metrics: get("Metrics").unwrap_or(d.metrics),
+            display: get("Display").map(Display::from_u32).unwrap_or(d.display),
+            graph_size: get("GraphSize").unwrap_or(d.graph_size).min(2),
+            interval_ms: get("IntervalMs").unwrap_or(d.interval_ms).clamp(250, 10_000),
+            history: get("History").unwrap_or(d.history).clamp(10, 300),
+            style: get("Style").unwrap_or(d.style).min(3),
+            colored: b("Colored", d.colored),
+            plate: b("Plate", d.plate),
+            bits: b("Bits", d.bits),
+            monitors: HashMap::new(),
+            language: get("Language").filter(|v| *v <= crate::lang::RUSSIAN).unwrap_or(d.language),
+        };
+        if s.metrics & ((1 << Metric::ALL.len()) - 1) == 0 {
+            s.metrics = d.metrics;
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        set("Metrics", self.metrics);
+        set("Display", self.display as u32);
+        set("GraphSize", self.graph_size);
+        set("IntervalMs", self.interval_ms);
+        set("History", self.history);
+        set("Style", self.style);
+        set("Colored", self.colored as u32);
+        set("Plate", self.plate as u32);
+        set("Bits", self.bits as u32);
+        set("Language", self.language);
+        for (id, m) in &self.monitors {
+            let key = monitor_key(id);
+            set_in(&key, "Hidden", m.hidden as u32);
+            set_in(&key, "Offset", m.offset as u32);
+            set_in(&key, "Reserve", m.reserve as u32);
+        }
+    }
+
+    pub fn monitor(&self, id: &str) -> MonitorSettings {
+        self.monitors.get(id).copied().unwrap_or_else(|| load_monitor(id))
+    }
+
+    /// Changes a monitor's settings in memory; `save` writes them.
+    pub fn monitor_mut(&mut self, id: &str) -> &mut MonitorSettings {
+        self.monitors.entry(id.to_string()).or_insert_with(|| load_monitor(id))
+    }
+
+    /// The chosen look, then ever more compact ones for a crowded taskbar.
+    pub fn looks(&self) -> Vec<(Display, u32)> {
+        let mut v = vec![(self.display, self.graph_size)];
+        let compact: &[Display] = match self.display {
+            Display::GraphAndValue => &[Display::GraphAndValue, Display::ValueOnGraph, Display::GraphOnly],
+            Display::ValueOnGraph => &[Display::ValueOnGraph, Display::GraphOnly],
+            Display::GraphOnly => &[Display::GraphOnly],
+            Display::ValueOnly => &[],
+        };
+        v.extend(compact.iter().map(|d| (*d, 0)));
+        v.dedup();
+        v
+    }
+
+    pub fn enabled(&self) -> Vec<Metric> {
+        Metric::ALL
+            .iter()
+            .copied()
+            .filter(|m| self.metrics & m.bit() != 0)
+            .collect()
+    }
+}
+
+/// Whether the taskbar uses the light theme (dark text).
+pub fn taskbar_is_light() -> bool {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("SystemUsesLightTheme");
+    let mut data = 0u32;
+    let mut size = 4u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut _,
+            &mut size,
+        )
+    };
+    r == 0 && data != 0
+}
+
+pub fn autostart_enabled() -> bool {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    r == 0
+}
+
+pub fn set_autostart(on: bool) {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
+    unsafe {
+        if on {
+            let cmd = wide(&format!("\"{}\"", crate::util::exe_path()));
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                cmd.as_ptr() as *const _,
+                (cmd.len() * 2) as u32,
+            );
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        }
+    }
+}

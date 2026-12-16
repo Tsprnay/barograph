@@ -1,0 +1,59 @@
+# Every push to dev becomes a test build: a pre-release such as v0.1.0-dev.12.
+name: Test build
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Test builds that stay available.
+      KEEP: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # Once that version is out, test builds belong to the next one.
+          if gh release view "v$base" >/dev/null 2>&1; then
+            base="${base%.*}.$(( ${base##*.} + 1 ))"
+          fi
+          echo "version=$base-dev.${{ github.run_number }}" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/build
+        with:
+          version: ${{ steps.version.outputs.version }}
+
+      - name: Publish
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "Test build $VERSION" \
+            --notes "Built from dev, commit $GITHUB_SHA. May be unstable."
+
+      - name: Remove old test builds
+        shell: bash
+        run: |
+          gh release list --limit 100 --json tagName,isPrerelease,createdAt \
+            --jq "[.[] | select(.isPrerelease and (.tagName | contains(\"-dev.\")))] | sort_by(.createdAt) | reverse | .[$KEEP:] | .[].tagName" |
+          tr -d '\r' | while read -r tag; do
+            gh release delete "$tag" --cleanup-tag --yes
+          done

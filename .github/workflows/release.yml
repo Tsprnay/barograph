@@ -1,0 +1,46 @@
+# A push to main releases the version from Cargo.toml, unless it is already out.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released, nothing to do"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/build
+        if: steps.version.outputs.new == 'true'
+        with:
+          version: ${{ steps.version.outputs.version }}
+
+      - name: Publish
+        if: steps.version.outputs.new == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/* --latest --target "$GITHUB_SHA" \
+            --title "Barograph $VERSION" --generate-notes

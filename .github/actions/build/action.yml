@@ -1,0 +1,28 @@
+name: Build
+description: Tests the app, builds it and puts the exe with its checksum into dist/
+
+inputs:
+  version:
+    description: Version shown in the app's menu
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Toolchain
+      shell: bash
+      run: |
+        rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+        rustup default stable-x86_64-pc-windows-gnu
+    - name: Test
+      shell: bash
+      run: cargo test --locked --release
+    - name: Build
+      shell: bash
+      env:
+        APP_VERSION: ${{ inputs.version }}
+      run: |
+        cargo build --locked --release
+        mkdir -p dist
+        cp target/release/barograph.exe dist/Barograph.exe
+        cd dist && sha256sum Barograph.exe | tee Barograph.exe.sha256
