@@ -1,6 +1,6 @@
 [package]
 name = "barograph"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "CPU, memory, disk, network and GPU graphs on the Windows taskbar"
 authors = ["Tsprnay"]
@@ -8,8 +8,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Tsprnay/barograph"
 
 [dependencies]
-# Only for UI Automation, which is COM and not in windows-sys.
+# Only for UI Automation and JSON, which are COM and not in windows-sys.
 windows = { version = "0.62", features = [
+    "Data_Json",
+    "Foundation_Collections",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Ole",
@@ -24,7 +26,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Registry",

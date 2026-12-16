@@ -84,6 +84,24 @@ impl Display {
     }
 }
 
+/// Which new versions the app installs by itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Updates {
+    Off = 0,
+    Releases = 1,
+    WithTests = 2,
+}
+
+impl Updates {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Updates::Off,
+            2 => Updates::WithTests,
+            _ => Updates::Releases,
+        }
+    }
+}
+
 /// Settings of one monitor. A monitor never seen before starts with the strip shown.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct MonitorSettings {
@@ -114,6 +132,7 @@ pub struct Settings {
     monitors: HashMap<String, MonitorSettings>,
     /// lang::AUTO, ENGLISH or RUSSIAN.
     pub language: u32,
+    pub updates: Updates,
 }
 
 impl Default for Settings {
@@ -130,6 +149,7 @@ impl Default for Settings {
             bits: false,
             monitors: HashMap::new(),
             language: crate::lang::AUTO,
+            updates: Updates::Releases,
         }
     }
 }
@@ -207,6 +227,7 @@ impl Settings {
             bits: b("Bits", d.bits),
             monitors: HashMap::new(),
             language: get("Language").filter(|v| *v <= crate::lang::RUSSIAN).unwrap_or(d.language),
+            updates: updates(),
         };
         if s.metrics & ((1 << Metric::ALL.len()) - 1) == 0 {
             s.metrics = d.metrics;
@@ -225,6 +246,7 @@ impl Settings {
         set("Plate", self.plate as u32);
         set("Bits", self.bits as u32);
         set("Language", self.language);
+        set("Updates", self.updates as u32);
         for (id, m) in &self.monitors {
             let key = monitor_key(id);
             set_in(&key, "Hidden", m.hidden as u32);
@@ -265,6 +287,11 @@ impl Settings {
     }
 }
 
+/// The choice as saved, for the updater's thread.
+pub fn updates() -> Updates {
+    get("Updates").map(Updates::from_u32).unwrap_or(Settings::default().updates)
+}
+
 /// Whether the taskbar uses the light theme (dark text).
 pub fn taskbar_is_light() -> bool {
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
@@ -302,12 +329,37 @@ pub fn autostart_enabled() -> bool {
     r == 0
 }
 
+fn autostart_command() -> String {
+    format!("\"{}\" {}", crate::util::exe_path(), crate::updater::ARG_STARTUP)
+}
+
+/// The entry made by version 0.1 lacks the argument that tells a start with Windows.
+pub fn renew_autostart() {
+    let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+        )
+    };
+    if r == 0 && buf.starts_with(&wide(&format!("\"{}\"", crate::util::exe_path()))) {
+        set_autostart(true);
+    }
+}
+
 pub fn set_autostart(on: bool) {
     let key = wide(RUN_KEY);
     let name = wide(RUN_VALUE);
     unsafe {
         if on {
-            let cmd = wide(&format!("\"{}\"", crate::util::exe_path()));
+            let cmd = wide(&autostart_command());
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key.as_ptr(),

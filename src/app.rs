@@ -15,7 +15,8 @@ use crate::metrics::{Data, Sample, Sampler};
 use crate::monitors::{self, Monitor};
 use crate::placement::{Fit, Geometry, Reserve, Widget};
 use crate::render::{self, Canvas, FontKey, GraphStyle, Kind, Line, Rgb, Series, Text};
-use crate::settings::{self, Display, Metric, Settings};
+use crate::settings::{self, Display, Metric, Settings, Updates};
+use crate::updater;
 use crate::util::{self, wide};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -59,6 +60,7 @@ const CMD_TASKMGR: u32 = 271;
 const CMD_AUTOSTART: u32 = 272;
 const CMD_EXIT: u32 = 273;
 const CMD_LANGUAGE: u32 = 280;
+const CMD_UPDATES: u32 = 290;
 const CMD_MONITOR: u32 = 300;
 
 const INTERVALS: [u32; 3] = [500, 1000, 2000];
@@ -1175,7 +1177,7 @@ impl App {
             for (i, n) in HISTORIES.iter().enumerate() {
                 add(upd, CMD_HISTORY + i as u32, &format!("{} {} {}", tr("History:", "История:"), n, tr("points", "точек")), st.history == *n, true, true);
             }
-            sub(menu, upd, tr("Updates", "Обновление"));
+            sub(menu, upd, tr("Refresh rate", "Частота обновления"));
 
             let units = CreatePopupMenu();
             add(units, CMD_BYTES, tr("Bytes per second (KB/s, MB/s)", "Байты в секунду (КБ/с, МБ/с)"), !st.bits, true, true);
@@ -1200,6 +1202,20 @@ impl App {
                 add(mons, CMD_ALL_MONITORS, tr("Show on all", "Показывать на всех"), false, false, hidden);
             }
             sub(menu, mons, tr("Monitors", "Мониторы"));
+
+            let vers = CreatePopupMenu();
+            let own = updater::official();
+            for (u, t) in [
+                (Updates::Off, tr("Off", "Выключено")),
+                (Updates::Releases, tr("Releases only", "Только релизы")),
+                (Updates::WithTests, tr("Releases and test builds", "Релизы и тестовые версии")),
+            ] {
+                add(vers, CMD_UPDATES + u as u32, t, st.updates == u, true, own);
+            }
+            sep(vers);
+            let when = if own { tr("Checked when Windows starts", "Проверяется при запуске Windows") } else { tr("Not available in a local build", "Недоступно в локальной сборке") };
+            add(vers, 0, when, false, false, false);
+            sub(menu, vers, tr("Automatic updates", "Автообновление"));
 
             // Each language under its own name, and the menu itself under both, so it
             // can be found whatever the current language is.
@@ -1266,6 +1282,7 @@ impl App {
                 st.language = id - CMD_LANGUAGE;
                 lang::set(st.language);
             }
+            _ if (CMD_UPDATES..CMD_UPDATES + 3).contains(&id) => st.updates = Updates::from_u32(id - CMD_UPDATES),
             _ if (CMD_HISTORY..CMD_HISTORY + 3).contains(&id) => st.history = HISTORIES[(id - CMD_HISTORY) as usize],
             _ => return true,
         }
@@ -1477,8 +1494,9 @@ fn register(name: &str, proc_: WNDPROC) {
     }
 }
 
-/// Creates the windows and runs the message loop until exit.
-pub fn run() {
+/// Creates the windows and runs the message loop until exit. `startup`: started by
+/// Windows, the moment to look for a new version.
+pub fn run(startup: bool) {
     register(STRIP_CLASS, Some(strip_proc));
     register(CARD_CLASS, Some(card_proc));
     register(HOST_CLASS, Some(host_proc));
@@ -1541,6 +1559,9 @@ pub fn run() {
             a.paint_all();
         });
         RegisterShellHookWindow(host);
+        if startup {
+            updater::start(host as isize, CMD_EXIT);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
