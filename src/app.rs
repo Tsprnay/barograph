@@ -61,6 +61,7 @@ const CMD_AUTOSTART: u32 = 272;
 const CMD_EXIT: u32 = 273;
 const CMD_LANGUAGE: u32 = 280;
 const CMD_UPDATES: u32 = 290;
+const CMD_CHECK_UPDATES: u32 = 295;
 const CMD_MONITOR: u32 = 300;
 
 const INTERVALS: [u32; 3] = [500, 1000, 2000];
@@ -1231,6 +1232,7 @@ impl App {
             add(menu, CMD_AUTOSTART, tr("Start with Windows", "Запускать вместе с Windows"), settings::autostart_enabled(), false, true);
             sep(menu);
             add(menu, 0, concat!("Barograph ", env!("APP_VERSION")), false, false, false);
+            add(menu, CMD_CHECK_UPDATES, tr("Check for updates", "Проверить обновления"), false, false, own);
             add(menu, CMD_EXIT, tr("Exit", "Выход"), false, false, true);
             menu
         }
@@ -1242,6 +1244,10 @@ impl App {
         match id {
             CMD_EXIT => return false,
             CMD_TASKMGR => open_task_manager(),
+            CMD_CHECK_UPDATES => {
+                updater::check_now(self.host as isize, CMD_EXIT);
+                return true;
+            }
             CMD_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
             CMD_RESET_POS => {
                 // The room for other widgets is measured again from what is there now.

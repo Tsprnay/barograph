@@ -1,7 +1,7 @@
 //! Updates the app from its GitHub releases.
 //!
-//! Runs once, shortly after Windows starts the app, on a thread that then ends. The new
-//! exe is downloaded next to the running one, compared with the checksum GitHub gives for
+//! Looks for a new version once, shortly after Windows starts the app, and when asked from
+//! the menu, each time on a thread that then ends. The new exe is downloaded next to the running one, compared with the checksum GitHub gives for
 //! it and started once as a trial. Then the two change places (Windows lets a running exe
 //! be renamed, not overwritten) and the app restarts.
 //!
@@ -10,15 +10,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::lang::tr;
 use crate::settings::{self, Updates};
 use crate::util::wide;
 use windows::Data::Json::JsonArray;
 use windows::core::HSTRING;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COMMAND};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/Tsprnay/barograph/releases?per_page=30";
@@ -44,6 +46,14 @@ struct Version {
     number: [u32; 3],
     release: bool,
     build: u32,
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let [a, b, c] = self.number;
+        write!(f, "{a}.{b}.{c}")?;
+        if self.release { Ok(()) } else { write!(f, "-dev.{}", self.build) }
+    }
 }
 
 /// "0.2.0", "0.2.0-dev.7", with or without a leading "v".
@@ -110,33 +120,115 @@ pub fn official() -> bool {
     env!("APP_OFFICIAL") == "yes"
 }
 
-/// Starts the check; `quit` is posted to `host` as a command once the new version waits.
-pub fn start(host: isize, quit: u32) {
-    if official() {
-        let _ = std::thread::Builder::new().name("updater".into()).spawn(move || run(host, quit));
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Held while checking: two checks could not both replace the exe.
+struct Turn;
+
+impl Turn {
+    fn take() -> Option<Turn> {
+        (!BUSY.swap(true, Ordering::SeqCst)).then_some(Turn)
     }
 }
 
-fn run(host: isize, quit: u32) {
-    let Some(current) = version(env!("APP_VERSION")) else { return };
-    for pause in ATTEMPTS {
-        std::thread::sleep(Duration::from_secs(pause));
-        // Read late, so a choice made meanwhile counts.
-        let channel = settings::updates();
-        if channel == Updates::Off {
-            return;
-        }
-        let Some(json) = get(API_HOST, API_PATH).and_then(|b| String::from_utf8(b).ok()) else { continue };
-        let Some(new) = parse(&json).ok().and_then(|l| newest(l, current, channel)) else { return };
-        let Some(exe) = get(DOWNLOAD_HOST, &new.path) else { continue };
-        if sha256(&exe) == new.sha256 && install(&exe) {
-            // Again and again, in case the window is busy; the process ends under us.
-            loop {
-                unsafe { PostMessageW(host as _, WM_COMMAND, quit as usize, 0) };
-                std::thread::sleep(Duration::from_secs(1));
+impl Drop for Turn {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    if official() {
+        let _ = std::thread::Builder::new().name("updater".into()).spawn(work);
+    }
+}
+
+/// The check at startup; `quit` is posted to `host` as a command once the new version
+/// waits.
+pub fn start(host: isize, quit: u32) {
+    in_background(move || {
+        for pause in ATTEMPTS {
+            std::thread::sleep(Duration::from_secs(pause));
+            // The user is already checking from the menu.
+            let Some(_turn) = Turn::take() else { return };
+            // Read late, so a choice made meanwhile counts.
+            let channel = settings::updates();
+            if channel == Updates::Off {
+                return;
+            }
+            match look(channel) {
+                Ok(None) => return,
+                Ok(Some(new)) => {
+                    if let Some(exe) = download(&new) {
+                        if install(&exe) {
+                            restart(host, quit);
+                        }
+                        return;
+                    }
+                }
+                Err(NoAnswer) => {}
             }
         }
-        return;
+    });
+}
+
+/// The check from the menu: says what it found and asks before installing.
+pub fn check_now(host: isize, quit: u32) {
+    in_background(move || {
+        // Otherwise a question or an answer is on the screen already.
+        let Some(_turn) = Turn::take() else { return };
+        // Switched-off automatic updates do not forbid asking for one.
+        let channel = match settings::updates() {
+            Updates::Off => Updates::Releases,
+            c => c,
+        };
+        let new = match look(channel) {
+            Ok(Some(new)) => new,
+            Ok(None) => {
+                let text = tr("You have the latest version", "У вас последняя версия");
+                message(&format!("{text}: {}", env!("APP_VERSION")), MB_ICONINFORMATION);
+                return;
+            }
+            Err(NoAnswer) => {
+                message(tr("Could not reach GitHub. Try again later.", "Не удалось связаться с GitHub. Попробуйте позже."), MB_ICONWARNING);
+                return;
+            }
+        };
+        let (found, ask) = (tr("New version", "Новая версия"), tr("Install it? Barograph will restart.", "Установить? Barograph перезапустится."));
+        if message(&format!("{found}: {}\n\n{ask}", new.version), MB_ICONQUESTION | MB_YESNO) != IDYES {
+            return;
+        }
+        if download(&new).is_some_and(|exe| install(&exe)) {
+            restart(host, quit);
+        }
+        message(tr("The update could not be installed.", "Не удалось установить обновление."), MB_ICONWARNING);
+    });
+}
+
+fn message(text: &str, kind: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let flags = kind | MB_SETFOREGROUND | MB_TOPMOST;
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Barograph").as_ptr(), flags) }
+}
+
+struct NoAnswer;
+
+/// The version to install, None if this one is the newest.
+fn look(channel: Updates) -> Result<Option<Release>, NoAnswer> {
+    let current = version(env!("APP_VERSION")).ok_or(NoAnswer)?;
+    let json = get(API_HOST, API_PATH).and_then(|b| String::from_utf8(b).ok()).ok_or(NoAnswer)?;
+    Ok(newest(parse(&json).map_err(|_| NoAnswer)?, current, channel))
+}
+
+fn download(r: &Release) -> Option<Vec<u8>> {
+    get(DOWNLOAD_HOST, &r.path).filter(|exe| sha256(exe) == r.sha256)
+}
+
+/// Makes the app exit, so that the new version waiting for it goes on.
+fn restart(host: isize, quit: u32) -> ! {
+    loop {
+        // Again and again, in case the window is busy; the process ends under us.
+        unsafe { PostMessageW(host as _, WM_COMMAND, quit as usize, 0) };
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -268,6 +360,7 @@ mod tests {
         let order = ["0.1.0", "0.1.1-dev.2", "0.1.1-dev.10", "0.1.1", "0.2.0-dev.1", "0.2.0", "0.10.0", "1.0.0"];
         for w in order.windows(2) {
             assert!(v(w[0]) < v(w[1]), "{} < {}", w[0], w[1]);
+            assert_eq!(v(w[0]).to_string(), w[0]);
         }
         assert_eq!(v("v0.2.0"), v("0.2.0"));
         for bad in ["", "v", "1.2", "1.2.3.4", "1.2.x", "1.2.3-beta", "1.2.3-dev.x", "nightly"] {

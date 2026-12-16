@@ -60,8 +60,10 @@ drawn under a full-screen game.
 ## Updates
 
 When Windows starts Barograph, it asks GitHub once whether there is a newer version. If
-so, it downloads it, compares its checksum and restarts into it. There are no checks at any
-other time, and none if **Start with Windows** is off.
+so, it downloads it, compares its checksum and restarts into it. There are no automatic
+checks at any other time, and none if **Start with Windows** is off.
+
+To check by hand, right-click → **Check for updates**.
 
 Right-click → **Automatic updates** has three choices: off, releases only (the default), or
 releases and test builds. Each code change on the `dev` branch becomes a test build on the
