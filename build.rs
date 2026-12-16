@@ -13,9 +13,10 @@ fn main() {
         )
         .expect("unable to embed manifest");
     }
-    // Test builds get a version of their own from the workflow.
-    let version = std::env::var("APP_VERSION").unwrap_or_else(|_| std::env::var("CARGO_PKG_VERSION").unwrap());
-    println!("cargo:rustc-env=APP_VERSION={version}");
+    // The release workflows set the version; only their builds update themselves.
+    let given = std::env::var("APP_VERSION").ok();
+    println!("cargo:rustc-env=APP_OFFICIAL={}", if given.is_some() { "yes" } else { "no" });
+    println!("cargo:rustc-env=APP_VERSION={}", given.unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap()));
     println!("cargo:rerun-if-env-changed=APP_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
 }

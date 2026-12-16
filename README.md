@@ -54,10 +54,15 @@ With three graphs on two monitors it was measured at about 0.35% of one CPU core
 of private memory (28-thread desktop). Counters you don't show are not read, and nothing is
 drawn under a full-screen game.
 
-## Test builds
+## Updates
 
-Each change on the `dev` branch is published as a pre-release on the
-[releases page](../../releases). These builds are newer, but may be unstable.
+When Windows starts Barograph, it asks GitHub once whether there is a newer version. If
+so, it downloads it, compares its checksum and restarts into it. There are no checks at any
+other time, and none if **Start with Windows** is off.
+
+Right-click → **Automatic updates** has three choices: off, releases only (the default), or
+releases and test builds. Each code change on the `dev` branch becomes a test build on the
+[releases page](../../releases); those are newer, but may be unstable.
 
 ## Build
 
@@ -67,8 +72,8 @@ You need [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain.
 cargo build --release
 ```
 
-The exe is `target/release/barograph.exe`. Settings are stored in the registry under
-`HKCU\Software\Barograph`.
+The exe is `target/release/barograph.exe`. Builds made this way do not update themselves.
+Settings are stored in the registry under `HKCU\Software\Barograph`.
 
 ## Uninstall
 
