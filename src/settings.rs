@@ -333,8 +333,26 @@ fn autostart_command() -> String {
     format!("\"{}\" {}", crate::util::exe_path(), crate::updater::ARG_STARTUP)
 }
 
-/// The entry made by version 0.1 lacks the argument that tells a start with Windows.
-pub fn renew_autostart() {
+/// Runs at every start. The first one turns on starting with Windows; after that it is up
+/// to the user, and an entry that no longer works is only repaired.
+pub fn prepare_autostart() {
+    let first_run = get("Metrics").is_none();
+    if first_run {
+        Settings::load().save();
+    }
+    if first_run || autostart_entry().is_some_and(|e| needs_repair(&e, &crate::util::exe_path(), |p| std::path::Path::new(p).exists())) {
+        set_autostart(true);
+    }
+}
+
+/// True if the entry starts an exe that was moved away, or starts `me` without the
+/// argument that tells a start with Windows (version 0.1 wrote it so).
+fn needs_repair(entry: &str, me: &str, exists: impl Fn(&str) -> bool) -> bool {
+    let Some((path, args)) = entry.strip_prefix('"').and_then(|e| e.split_once('"')) else { return false };
+    if path.eq_ignore_ascii_case(me) { !args.contains(crate::updater::ARG_STARTUP) } else { !exists(path) }
+}
+
+fn autostart_entry() -> Option<String> {
     let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
     let mut buf = [0u16; 1024];
     let mut size = std::mem::size_of_val(&buf) as u32;
@@ -349,9 +367,8 @@ pub fn renew_autostart() {
             &mut size,
         )
     };
-    if r == 0 && buf.starts_with(&wide(&format!("\"{}\"", crate::util::exe_path()))) {
-        set_autostart(true);
-    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
 pub fn set_autostart(on: bool) {
@@ -371,5 +388,22 @@ pub fn set_autostart(on: bool) {
         } else {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_repair() {
+        let me = r"C:\Apps\Barograph.exe";
+        let repair = |entry: &str| needs_repair(entry, me, |p| p == r"D:\Other\Barograph.exe");
+        assert!(!repair(r#""C:\Apps\Barograph.exe" --startup"#));
+        assert!(repair(r#""C:\Apps\Barograph.exe""#));
+        // Moved here from the downloads folder.
+        assert!(repair(r#""C:\Downloads\Barograph.exe" --startup"#));
+        // Another copy that is still there keeps its entry.
+        assert!(!repair(r#""D:\Other\Barograph.exe" --startup"#));
     }
 }
