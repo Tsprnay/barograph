@@ -33,7 +33,10 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
 1. Download `Barograph.exe` from the
    [latest release](../../releases/latest) and put it in a folder where it can stay.
 2. Run it. The graphs appear next to the tray.
-3. To start it with Windows, right-click the graphs and tick **Start with Windows**.
+3. From then on it starts with Windows. To change that, right-click the graphs and untick
+   **Start with Windows**.
+
+If you move the exe later, run it once from its new place.
 
 The exe is not code-signed, so Windows may show a SmartScreen warning on first start.
 

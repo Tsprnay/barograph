@@ -35,7 +35,7 @@ fn main() {
         return;
     }
     updater::clean_up();
-    settings::renew_autostart();
+    settings::prepare_autostart();
     app::run(has(updater::ARG_STARTUP));
     unsafe { CloseHandle(mutex) };
 }
