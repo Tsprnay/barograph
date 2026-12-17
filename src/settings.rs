@@ -106,10 +106,8 @@ impl Updates {
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct MonitorSettings {
     pub hidden: bool,
-    /// Distance (in 96-DPI pixels) the user dragged the strip away from the tray.
-    pub offset: i32,
-    /// Room (96-DPI pixels) kept free next to the tray for other apps' widgets.
-    pub reserve: i32,
+    /// How many other apps' widgets the user put between the strip and the tray.
+    pub order: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -205,11 +203,9 @@ fn monitor_key(id: &str) -> String {
 
 fn load_monitor(id: &str) -> MonitorSettings {
     let key = monitor_key(id);
-    let distance = |n: &str| get_in(&key, n).unwrap_or(0).min(4000) as i32;
     MonitorSettings {
         hidden: get_in(&key, "Hidden").unwrap_or(0) != 0,
-        offset: distance("Offset"),
-        reserve: distance("Reserve"),
+        order: get_in(&key, "Order").unwrap_or(0).min(50),
     }
 }
 
@@ -286,8 +282,7 @@ impl Settings {
         for (id, m) in &self.monitors {
             let key = monitor_key(id);
             set_in(&key, "Hidden", m.hidden as u32);
-            set_in(&key, "Offset", m.offset as u32);
-            set_in(&key, "Reserve", m.reserve as u32);
+            set_in(&key, "Order", m.order);
         }
     }
 
