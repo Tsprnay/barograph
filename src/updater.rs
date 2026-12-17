@@ -6,14 +6,15 @@
 //! be renamed, not overwritten) and the app restarts.
 //!
 //! Only builds made by the release workflows update themselves, so a local build is never
-//! replaced while working on it.
+//! replaced while working on it, nor are winget and Scoop copies.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::lang::tr;
+use crate::lang::{fill, t, tr};
+use crate::package;
 use crate::settings::{self, Updates};
 use crate::util::wide;
 use windows::Data::Json::JsonArray;
@@ -138,7 +139,7 @@ impl Drop for Turn {
 }
 
 fn in_background(work: impl FnOnce() + Send + 'static) {
-    if official() {
+    if official() && package::manager().is_none() {
         let _ = std::thread::Builder::new().name("updater".into()).spawn(work);
     }
 }
@@ -174,6 +175,10 @@ pub fn start(host: isize, quit: u32) {
 
 /// The check from the menu: says what it found and asks before installing.
 pub fn check_now(host: isize, quit: u32) {
+    if let Some(m) = package::manager() {
+        std::thread::spawn(move || message(&fill(t::INSTALLED_BY, &[&m.name(), &m.command()]), MB_ICONINFORMATION));
+        return;
+    }
     in_background(move || {
         // Otherwise a question or an answer is on the screen already.
         let Some(_turn) = Turn::take() else { return };
@@ -185,23 +190,21 @@ pub fn check_now(host: isize, quit: u32) {
         let new = match look(channel) {
             Ok(Some(new)) => new,
             Ok(None) => {
-                let text = tr("You have the latest version", "У вас последняя версия");
-                message(&format!("{text}: {}", env!("APP_VERSION")), MB_ICONINFORMATION);
+                message(&fill(t::LATEST_VERSION, &[&env!("APP_VERSION")]), MB_ICONINFORMATION);
                 return;
             }
             Err(NoAnswer) => {
-                message(tr("Could not reach GitHub. Try again later.", "Не удалось связаться с GitHub. Попробуйте позже."), MB_ICONWARNING);
+                message(tr(t::NO_CONNECTION), MB_ICONWARNING);
                 return;
             }
         };
-        let (found, ask) = (tr("New version", "Новая версия"), tr("Install it? Barograph will restart.", "Установить? Barograph перезапустится."));
-        if message(&format!("{found}: {}\n\n{ask}", new.version), MB_ICONQUESTION | MB_YESNO) != IDYES {
+        if message(&fill(t::NEW_VERSION, &[&new.version]), MB_ICONQUESTION | MB_YESNO) != IDYES {
             return;
         }
         if download(&new).is_some_and(|exe| install(&exe)) {
             restart(host, quit);
         }
-        message(tr("The update could not be installed.", "Не удалось установить обновление."), MB_ICONWARNING);
+        message(tr(t::INSTALL_FAILED), MB_ICONWARNING);
     });
 }
 

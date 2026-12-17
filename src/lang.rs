@@ -1,44 +1,77 @@
-//! Interface language. By default Russian on a Russian Windows and English everywhere
-//! else; the menu can force either one.
+//! Interface language: lang/*.json, compiled in by build.rs.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
-use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
-const LANG_RUSSIAN: u16 = 0x19;
-
-// Values of the Language setting.
-pub const AUTO: u32 = 0;
-pub const ENGLISH: u32 = 1;
-pub const RUSSIAN: u32 = 2;
-
-static CHOICE: AtomicU32 = AtomicU32::new(AUTO);
-
-pub fn set(choice: u32) {
-    CHOICE.store(choice, Ordering::Relaxed);
+pub struct Lang {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub text: [&'static str; COUNT],
 }
 
-/// The low ten bits of a language id are the language, the rest is the region.
-fn is_russian(langid: u16) -> bool {
-    langid & 0x3FF == LANG_RUSSIAN
+include!(concat!(env!("OUT_DIR"), "/lang.rs"));
+
+const AUTO: usize = usize::MAX;
+
+static CHOICE: AtomicUsize = AtomicUsize::new(AUTO);
+
+pub fn set(code: &str) {
+    CHOICE.store(find(code).unwrap_or(AUTO), Ordering::Relaxed);
 }
 
-fn windows_is_russian() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| is_russian(unsafe { GetUserDefaultUILanguage() }))
+fn find(code: &str) -> Option<usize> {
+    LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(code))
 }
 
-fn use_russian(choice: u32, windows_russian: bool) -> bool {
-    match choice {
-        ENGLISH => false,
-        RUSSIAN => true,
-        _ => windows_russian,
+/// "zh-Hans-CN", then "zh-Hans", then "zh", then English.
+fn for_locale(locale: &str) -> usize {
+    let mut tag = locale;
+    loop {
+        if let Some(i) = find(tag) {
+            return i;
+        }
+        match tag.rsplit_once('-') {
+            Some((shorter, _)) => tag = shorter,
+            None => return 0,
+        }
     }
 }
 
-/// Picks the text for the current language.
-pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
-    if use_russian(CHOICE.load(Ordering::Relaxed), windows_is_russian()) { ru } else { en }
+fn windows_language() -> usize {
+    static CACHE: OnceLock<usize> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut buf = [0u16; 85];
+        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+        let len = (n.max(1) - 1) as usize;
+        for_locale(&String::from_utf16_lossy(&buf[..len]))
+    })
+}
+
+pub fn current() -> &'static Lang {
+    let i = match CHOICE.load(Ordering::Relaxed) {
+        AUTO => windows_language(),
+        i => i,
+    };
+    &LANGS[i]
+}
+
+pub fn tr(key: usize) -> &'static str {
+    current().text[key]
+}
+
+pub fn fill(key: usize, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter();
+    for (i, part) in tr(key).split("{}").enumerate() {
+        if i > 0 {
+            if let Some(a) = args.next() {
+                out += &a.to_string();
+            }
+        }
+        out += part;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -46,20 +79,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn choice_overrides_windows() {
-        for windows in [false, true] {
-            assert!(!use_russian(ENGLISH, windows));
-            assert!(use_russian(RUSSIAN, windows));
-            assert_eq!(use_russian(AUTO, windows), windows);
-        }
+    fn english_comes_first() {
+        assert_eq!(LANGS[0].code, "en");
+        assert!(find("RU").is_some());
     }
 
     #[test]
-    fn only_russian_is_russian() {
-        assert!(is_russian(0x0419)); // ru-RU
-        assert!(is_russian(0x0819)); // ru-MD
-        assert!(!is_russian(0x0409)); // en-US
-        assert!(!is_russian(0x0422)); // uk-UA
-        assert!(!is_russian(0x0407)); // de-DE
+    fn windows_locale_picks_closest() {
+        let ru = find("ru").unwrap();
+        assert_eq!(for_locale("ru-RU"), ru);
+        assert_eq!(for_locale("ru"), ru);
+        assert_eq!(for_locale("en-US"), 0);
+        assert_eq!(for_locale("xx-Yyyy-ZZ"), 0);
+        assert_eq!(for_locale(""), 0);
+    }
+
+    #[test]
+    fn holes_are_filled() {
+        set("en");
+        assert_eq!(fill(t::EVERY_SECONDS, &[&0.5]), "Every 0.5 s");
+        assert_eq!(fill(t::INSTALLED_BY, &[&"winget", &"cmd"]).matches("winget").count(), 1);
+        set("");
     }
 }

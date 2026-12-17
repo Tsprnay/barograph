@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::lang::tr;
+use crate::lang::{t, tr};
 use crate::util::wide;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -348,10 +348,10 @@ impl Kind {
 
     pub fn title(self) -> &'static str {
         match self {
-            Kind::Line => tr("Line", "Линия"),
-            Kind::Soft => tr("Line with soft fill", "Линия с мягкой заливкой"),
-            Kind::Bars => tr("Bars", "Столбики"),
-            Kind::Classic => tr("Like Task Manager (frame and grid)", "Как в диспетчере задач (рамка и сетка)"),
+            Kind::Line => tr(t::STYLE_LINE),
+            Kind::Soft => tr(t::STYLE_SOFT),
+            Kind::Bars => tr(t::STYLE_BARS),
+            Kind::Classic => tr(t::STYLE_CLASSIC),
         }
     }
 }

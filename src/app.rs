@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::explorer::{Clock, Locator};
-use crate::lang::{self, tr};
+use crate::lang::{self, fill, t, tr};
 use crate::metrics::{Data, Sample, Sampler};
 use crate::monitors::{self, Monitor};
 use crate::placement::{Fit, Geometry, Reserve, Widget};
 use crate::render::{self, Canvas, FontKey, GraphStyle, Kind, Line, Rgb, Series, Text};
 use crate::settings::{self, Display, Metric, Settings, Updates};
-use crate::updater;
+use crate::{package, updater};
 use crate::util::{self, wide};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -59,10 +59,10 @@ const CMD_RESET_POS: u32 = 270;
 const CMD_TASKMGR: u32 = 271;
 const CMD_AUTOSTART: u32 = 272;
 const CMD_EXIT: u32 = 273;
-const CMD_LANGUAGE: u32 = 280;
 const CMD_UPDATES: u32 = 290;
 const CMD_CHECK_UPDATES: u32 = 295;
 const CMD_MONITOR: u32 = 300;
+const CMD_LANGUAGE: u32 = 1000;
 
 const INTERVALS: [u32; 3] = [500, 1000, 2000];
 const HISTORIES: [u32; 3] = [30, 60, 120];
@@ -892,26 +892,26 @@ impl App {
 
         let pct = |x: f32| format!("{:.0}%", (x * 100.0).round());
         let rows: Vec<(&str, String)> = match m {
-            Metric::Cpu => vec![(tr("Usage", "Загрузка"), pct(last.cpu))],
+            Metric::Cpu => vec![(tr(t::USAGE), pct(last.cpu))],
             Metric::Memory => vec![
-                (tr("In use", "Используется"), util::gb(last.mem_used)),
-                (tr("Available", "Доступно"), util::gb(last.mem_total.saturating_sub(last.mem_used))),
-                (tr("Total", "Всего"), util::gb(last.mem_total)),
+                (tr(t::IN_USE), util::gb(last.mem_used)),
+                (tr(t::AVAILABLE), util::gb(last.mem_total.saturating_sub(last.mem_used))),
+                (tr(t::TOTAL), util::gb(last.mem_total)),
             ],
             Metric::Disk => vec![
-                (tr("Active time", "Активность"), pct(last.disk)),
-                (tr("Read", "Чтение"), util::rate(last.disk_read, false)),
-                (tr("Write", "Запись"), util::rate(last.disk_write, false)),
+                (tr(t::ACTIVE_TIME), pct(last.disk)),
+                (tr(t::READ), util::rate(last.disk_read, false)),
+                (tr(t::WRITE), util::rate(last.disk_write, false)),
             ],
             Metric::Network | Metric::Download | Metric::Upload => vec![
-                (tr("Receive", "Приём"), util::rate(last.rx, bits)),
-                (tr("Send", "Отдача"), util::rate(last.tx, bits)),
-                (tr("Received since start", "Получено с запуска"), bytes(view.total_rx)),
-                (tr("Sent since start", "Отправлено с запуска"), bytes(view.total_tx)),
+                (tr(t::RECEIVE), util::rate(last.rx, bits)),
+                (tr(t::SEND), util::rate(last.tx, bits)),
+                (tr(t::RECEIVED_SINCE_START), bytes(view.total_rx)),
+                (tr(t::SENT_SINCE_START), bytes(view.total_tx)),
             ],
             Metric::Gpu => match last.gpu {
-                Some(g) => vec![(tr("Usage (busiest engine)", "Загрузка (самый занятый движок)"), pct(g))],
-                None => vec![(tr("GPU counters unavailable", "Счётчики GPU недоступны"), String::new())],
+                Some(g) => vec![(tr(t::USAGE_BUSIEST_ENGINE), pct(g))],
+                None => vec![(tr(t::GPU_UNAVAILABLE), String::new())],
             },
         };
         let headline = match m {
@@ -919,12 +919,13 @@ impl App {
             _ => data.values[0].clone(),
         };
         let seconds = points as u32 * self.settings.interval_ms / 1000;
+        let period = fill(t::CARD_PERIOD, &[&seconds]);
         let scale_text = match data.scale {
-            Some(s) => format!("{} {} · {} {}", seconds, tr("s", "с"), tr("scale", "шкала"), util::rate(s, bits)),
-            None => format!("{} {} · 0–100%", seconds, tr("s", "с")),
+            Some(s) => format!("{period} · {}", fill(t::CARD_SCALE, &[&util::rate(s, bits)])),
+            None => format!("{period} · 0–100%"),
         };
         let title = match m {
-            Metric::Network => tr("Network", "Сеть"),
+            Metric::Network => tr(t::NETWORK),
             other => other.title(),
         };
 
@@ -1118,13 +1119,13 @@ impl App {
                 if !enabled {
                     flags |= MF_GRAYED;
                 }
-                AppendMenuW(m, flags, id as usize, wide(text).as_ptr());
+                AppendMenuW(m, flags, id as usize, wide(&text.replace('&', "&&")).as_ptr());
                 if radio && checked {
                     CheckMenuRadioItem(m, id, id, id, MF_BYCOMMAND);
                 }
             };
             let sub = |m: HMENU, child: HMENU, text: &str| {
-                AppendMenuW(m, MF_POPUP, child as usize, wide(text).as_ptr());
+                AppendMenuW(m, MF_POPUP, child as usize, wide(&text.replace('&', "&&")).as_ptr());
             };
             let sep = |m: HMENU| {
                 AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
@@ -1144,55 +1145,55 @@ impl App {
                 let on = st.metrics & m.bit() != 0;
                 add(graphs, CMD_METRIC + i as u32, m.title(), on, false, !(on && only_one));
             }
-            sub(menu, graphs, tr("Graphs", "Графики"));
+            sub(menu, graphs, tr(t::GRAPHS));
 
             let disp = CreatePopupMenu();
-            for (i, t) in [tr("Graph and value", "График и значение"), tr("Value over graph", "Значение поверх графика"), tr("Graph only", "Только график"), tr("Value only", "Только значение")]
+            for (i, text) in [tr(t::GRAPH_AND_VALUE), tr(t::VALUE_OVER_GRAPH), tr(t::GRAPH_ONLY), tr(t::VALUE_ONLY)]
                 .iter()
                 .enumerate()
             {
-                add(disp, CMD_DISPLAY + i as u32, t, st.display as u32 == i as u32, true, true);
+                add(disp, CMD_DISPLAY + i as u32, text, st.display as u32 == i as u32, true, true);
             }
-            sub(menu, disp, tr("View", "Вид"));
+            sub(menu, disp, tr(t::VIEW));
 
             let size = CreatePopupMenu();
-            for (i, t) in [tr("Narrow", "Узкий"), tr("Medium", "Средний"), tr("Wide", "Широкий")].iter().enumerate() {
-                add(size, CMD_SIZE + i as u32, t, st.graph_size == i as u32, true, true);
+            for (i, text) in [tr(t::NARROW), tr(t::MEDIUM), tr(t::WIDE)].iter().enumerate() {
+                add(size, CMD_SIZE + i as u32, text, st.graph_size == i as u32, true, true);
             }
-            sub(menu, size, tr("Graph width", "Ширина графика"));
+            sub(menu, size, tr(t::GRAPH_WIDTH));
 
             let look = CreatePopupMenu();
             for k in Kind::ALL {
                 add(look, CMD_STYLE + k as u32, k.title(), st.style == k as u32, true, true);
             }
             sep(look);
-            add(look, CMD_COLORED, tr("Colored graphs", "Цветные графики"), st.colored, false, true);
-            add(look, CMD_PLATE, tr("Background", "Подложка"), st.plate, false, true);
-            sub(menu, look, tr("Style", "Стиль"));
+            add(look, CMD_COLORED, tr(t::COLORED_GRAPHS), st.colored, false, true);
+            add(look, CMD_PLATE, tr(t::BACKGROUND), st.plate, false, true);
+            sub(menu, look, tr(t::STYLE));
 
             let upd = CreatePopupMenu();
             for (i, ms) in INTERVALS.iter().enumerate() {
-                add(upd, CMD_INTERVAL + i as u32, &format!("{} {} {}", tr("Every", "Каждые"), *ms as f32 / 1000.0, tr("s", "с")), st.interval_ms == *ms, true, true);
+                add(upd, CMD_INTERVAL + i as u32, &fill(t::EVERY_SECONDS, &[&(*ms as f32 / 1000.0)]), st.interval_ms == *ms, true, true);
             }
             sep(upd);
             for (i, n) in HISTORIES.iter().enumerate() {
-                add(upd, CMD_HISTORY + i as u32, &format!("{} {} {}", tr("History:", "История:"), n, tr("points", "точек")), st.history == *n, true, true);
+                add(upd, CMD_HISTORY + i as u32, &fill(t::HISTORY_POINTS, &[n]), st.history == *n, true, true);
             }
-            sub(menu, upd, tr("Refresh rate", "Частота обновления"));
+            sub(menu, upd, tr(t::REFRESH_RATE));
 
             let units = CreatePopupMenu();
-            add(units, CMD_BYTES, tr("Bytes per second (KB/s, MB/s)", "Байты в секунду (КБ/с, МБ/с)"), !st.bits, true, true);
-            add(units, CMD_BITS, tr("Bits per second (Kbps, Mbps)", "Биты в секунду (Кбит/с, Мбит/с)"), st.bits, true, true);
-            sub(menu, units, tr("Network units", "Единицы сети"));
+            add(units, CMD_BYTES, tr(t::BYTES_PER_SECOND), !st.bits, true, true);
+            add(units, CMD_BITS, tr(t::BITS_PER_SECOND), st.bits, true, true);
+            sub(menu, units, tr(t::NETWORK_UNITS));
 
             let mons = CreatePopupMenu();
             let shown = bars.iter().filter(|id| !st.monitor(id).hidden).count();
             for (i, m) in self.monitors.iter().enumerate() {
                 let on = !st.monitor(&m.id).hidden;
-                let mut text = m.label(i + 1).replace('&', "&&");
+                let mut text = m.label(i + 1);
                 let has_bar = bars.contains(&m.id);
                 if !has_bar {
-                    text += tr(": no taskbar here", ": нет панели задач");
+                    text += tr(t::NO_TASKBAR_HERE);
                 }
                 // The last one stays on: its strip is the only way back to this menu.
                 add(mons, CMD_MONITOR + i as u32, &text, on && has_bar, false, has_bar && !(on && shown == 1));
@@ -1200,40 +1201,46 @@ impl App {
             if self.monitors.len() > 1 {
                 sep(mons);
                 let hidden = self.monitors.iter().any(|m| st.monitor(&m.id).hidden);
-                add(mons, CMD_ALL_MONITORS, tr("Show on all", "Показывать на всех"), false, false, hidden);
+                add(mons, CMD_ALL_MONITORS, tr(t::SHOW_ON_ALL), false, false, hidden);
             }
-            sub(menu, mons, tr("Monitors", "Мониторы"));
+            sub(menu, mons, tr(t::MONITORS));
 
             let vers = CreatePopupMenu();
             let own = updater::official();
-            for (u, t) in [
-                (Updates::Off, tr("Off", "Выключено")),
-                (Updates::Releases, tr("Releases only", "Только релизы")),
-                (Updates::WithTests, tr("Releases and test builds", "Релизы и тестовые версии")),
+            let manager = package::manager();
+            for (u, text) in [
+                (Updates::Off, tr(t::UPDATES_OFF)),
+                (Updates::Releases, tr(t::UPDATES_RELEASES)),
+                (Updates::WithTests, tr(t::UPDATES_WITH_TESTS)),
             ] {
-                add(vers, CMD_UPDATES + u as u32, t, st.updates == u, true, own);
+                add(vers, CMD_UPDATES + u as u32, text, st.updates == u && manager.is_none(), true, own && manager.is_none());
             }
             sep(vers);
-            let when = if own { tr("Checked when Windows starts", "Проверяется при запуске Windows") } else { tr("Not available in a local build", "Недоступно в локальной сборке") };
-            add(vers, 0, when, false, false, false);
-            sub(menu, vers, tr("Automatic updates", "Автообновление"));
+            let when = match manager {
+                _ if !own => tr(t::NOT_IN_LOCAL_BUILD).to_string(),
+                Some(m) => fill(t::UPDATED_BY, &[&m.name()]),
+                None => tr(t::CHECKED_WHEN_WINDOWS_STARTS).to_string(),
+            };
+            add(vers, 0, &when, false, false, false);
+            sub(menu, vers, tr(t::AUTOMATIC_UPDATES));
 
-            // Each language under its own name, and the menu itself under both, so it
-            // can be found whatever the current language is.
             let langs = CreatePopupMenu();
-            for (id, t) in [(lang::AUTO, tr("Same as Windows", "Как в Windows")), (lang::ENGLISH, "English"), (lang::RUSSIAN, "Русский")] {
-                add(langs, CMD_LANGUAGE + id, t, st.language == id, true, true);
+            add(langs, CMD_LANGUAGE, tr(t::SAME_AS_WINDOWS), st.language.is_empty(), true, true);
+            for (i, l) in lang::LANGS.iter().enumerate() {
+                add(langs, CMD_LANGUAGE + 1 + i as u32, l.name, st.language.eq_ignore_ascii_case(l.code), true, true);
             }
-            sub(menu, langs, tr("Language / Язык", "Язык / Language"));
+            let title = tr(t::LANGUAGE);
+            let english = lang::LANGS[0].text[t::LANGUAGE];
+            sub(menu, langs, &if title == english { title.to_string() } else { format!("{title} / {english}") });
 
             sep(menu);
-            add(menu, CMD_RESET_POS, tr("Reset position (next to the tray)", "Вернуть на место (у трея)"), false, false, self.strips.iter().any(|s| s.reserve.room != 0 || st.monitor(&s.monitor).offset != 0));
-            add(menu, CMD_TASKMGR, tr("Open Task Manager", "Открыть диспетчер задач"), false, false, true);
-            add(menu, CMD_AUTOSTART, tr("Start with Windows", "Запускать вместе с Windows"), settings::autostart_enabled(), false, true);
+            add(menu, CMD_RESET_POS, tr(t::RESET_POSITION), false, false, self.strips.iter().any(|s| s.reserve.room != 0 || st.monitor(&s.monitor).offset != 0));
+            add(menu, CMD_TASKMGR, tr(t::OPEN_TASK_MANAGER), false, false, true);
+            add(menu, CMD_AUTOSTART, tr(t::START_WITH_WINDOWS), settings::autostart_enabled(), false, true);
             sep(menu);
             add(menu, 0, concat!("Barograph ", env!("APP_VERSION")), false, false, false);
-            add(menu, CMD_CHECK_UPDATES, tr("Check for updates", "Проверить обновления"), false, false, own);
-            add(menu, CMD_EXIT, tr("Exit", "Выход"), false, false, true);
+            add(menu, CMD_CHECK_UPDATES, tr(t::CHECK_FOR_UPDATES), false, false, own);
+            add(menu, CMD_EXIT, tr(t::EXIT), false, false, true);
             menu
         }
     }
@@ -1284,9 +1291,12 @@ impl App {
             _ if (CMD_INTERVAL..CMD_INTERVAL + 3).contains(&id) => {
                 st.interval_ms = INTERVALS[(id - CMD_INTERVAL) as usize];
             }
-            _ if (CMD_LANGUAGE..=CMD_LANGUAGE + lang::RUSSIAN).contains(&id) => {
-                st.language = id - CMD_LANGUAGE;
-                lang::set(st.language);
+            _ if (CMD_LANGUAGE..=CMD_LANGUAGE + lang::LANGS.len() as u32).contains(&id) => {
+                st.language = match id - CMD_LANGUAGE {
+                    0 => String::new(),
+                    i => lang::LANGS[i as usize - 1].code.to_string(),
+                };
+                lang::set(&st.language);
             }
             _ if (CMD_UPDATES..CMD_UPDATES + 3).contains(&id) => st.updates = Updates::from_u32(id - CMD_UPDATES),
             _ if (CMD_HISTORY..CMD_HISTORY + 3).contains(&id) => st.history = HISTORIES[(id - CMD_HISTORY) as usize],
@@ -1311,11 +1321,11 @@ impl App {
 fn bytes(b: u64) -> String {
     let v = b as f64;
     if v >= 1e9 {
-        format!("{:.2} {}", v / 1e9, tr("GB", "ГБ"))
+        format!("{:.2} {}", v / 1e9, tr(t::GB))
     } else if v >= 1e6 {
-        format!("{:.1} {}", v / 1e6, tr("MB", "МБ"))
+        format!("{:.1} {}", v / 1e6, tr(t::MB))
     } else {
-        format!("{:.0} {}", v / 1e3, tr("KB", "КБ"))
+        format!("{:.0} {}", v / 1e3, tr(t::KB))
     }
 }
 
@@ -1539,7 +1549,7 @@ pub fn run(startup: bool) {
             std::ptr::null(),
         );
         let settings = Settings::load();
-        lang::set(settings.language);
+        lang::set(&settings.language);
         let sampler = Sampler::start(host as isize, WM_SAMPLE, settings.interval_ms, settings.metrics);
         let app = App {
             host,

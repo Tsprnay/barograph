@@ -1,6 +1,6 @@
-//! User settings, stored as DWORDs under HKCU\Software\Barograph.
+//! User settings, stored under HKCU\Software\Barograph.
 
-use crate::lang::tr;
+use crate::lang::{t, tr};
 use crate::util::wide;
 use std::collections::HashMap;
 use windows_sys::Win32::System::Registry::*;
@@ -39,26 +39,26 @@ impl Metric {
     /// Name in the menu and on the hover card.
     pub fn title(self) -> &'static str {
         match self {
-            Metric::Cpu => tr("CPU", "ЦП"),
-            Metric::Memory => tr("Memory", "Память"),
-            Metric::Disk => tr("Disk", "Диск"),
-            Metric::Network => tr("Network (receive + send)", "Сеть (приём + отдача)"),
-            Metric::Download => tr("Network: receive", "Сеть: приём"),
-            Metric::Upload => tr("Network: send", "Сеть: отдача"),
-            Metric::Gpu => tr("GPU", "Графический процессор"),
+            Metric::Cpu => tr(t::CPU_TITLE),
+            Metric::Memory => tr(t::MEMORY_TITLE),
+            Metric::Disk => tr(t::DISK_TITLE),
+            Metric::Network => tr(t::NETWORK_TITLE),
+            Metric::Download => tr(t::RECEIVE_TITLE),
+            Metric::Upload => tr(t::SEND_TITLE),
+            Metric::Gpu => tr(t::GPU_TITLE),
         }
     }
 
     /// Short caption drawn next to the graph.
     pub fn caption(self) -> &'static str {
         match self {
-            Metric::Cpu => tr("CPU", "ЦП"),
-            Metric::Memory => tr("RAM", "ОЗУ"),
-            Metric::Disk => tr("Disk", "Диск"),
-            Metric::Network => tr("Network", "Сеть"),
-            Metric::Download => tr("Receive", "Приём"),
-            Metric::Upload => tr("Send", "Отдача"),
-            Metric::Gpu => "GPU",
+            Metric::Cpu => tr(t::CPU),
+            Metric::Memory => tr(t::RAM),
+            Metric::Disk => tr(t::DISK),
+            Metric::Network => tr(t::NETWORK),
+            Metric::Download => tr(t::RECEIVE),
+            Metric::Upload => tr(t::SEND),
+            Metric::Gpu => tr(t::GPU),
         }
     }
 }
@@ -130,8 +130,8 @@ pub struct Settings {
     pub bits: bool,
     /// By monitor id, filled as monitors are seen.
     monitors: HashMap<String, MonitorSettings>,
-    /// lang::AUTO, ENGLISH or RUSSIAN.
-    pub language: u32,
+    /// Empty: as Windows.
+    pub language: String,
     pub updates: Updates,
 }
 
@@ -143,14 +143,50 @@ impl Default for Settings {
             graph_size: 1,
             interval_ms: 1000,
             history: 60,
-            style: 0,
+            style: crate::render::Kind::Soft as u32,
             colored: true,
             plate: false,
             bits: false,
             monitors: HashMap::new(),
-            language: crate::lang::AUTO,
+            language: String::new(),
             updates: Updates::Releases,
         }
+    }
+}
+
+/// Before 0.3: 1 English, 2 Russian.
+fn language() -> String {
+    match get("Language") {
+        Some(1) => "en".into(),
+        Some(2) => "ru".into(),
+        Some(_) => String::new(),
+        None => get_text("Language").unwrap_or_default(),
+    }
+}
+
+fn get_text(name: &str) -> Option<String> {
+    let (key, name) = (wide(KEY), wide(name));
+    let mut buf = [0u16; 64];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+        )
+    };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+fn set_text(name: &str, v: &str) {
+    let (key, name, v) = (wide(KEY), wide(name), wide(v));
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
     }
 }
 
@@ -226,7 +262,7 @@ impl Settings {
             plate: b("Plate", d.plate),
             bits: b("Bits", d.bits),
             monitors: HashMap::new(),
-            language: get("Language").filter(|v| *v <= crate::lang::RUSSIAN).unwrap_or(d.language),
+            language: language(),
             updates: updates(),
         };
         if s.metrics & ((1 << Metric::ALL.len()) - 1) == 0 {
@@ -245,7 +281,7 @@ impl Settings {
         set("Colored", self.colored as u32);
         set("Plate", self.plate as u32);
         set("Bits", self.bits as u32);
-        set("Language", self.language);
+        set_text("Language", &self.language);
         set("Updates", self.updates as u32);
         for (id, m) in &self.monitors {
             let key = monitor_key(id);
@@ -330,7 +366,11 @@ pub fn autostart_enabled() -> bool {
 }
 
 fn autostart_command() -> String {
-    format!("\"{}\" {}", crate::util::exe_path(), crate::updater::ARG_STARTUP)
+    format!("\"{}\" {}", my_path(), crate::updater::ARG_STARTUP)
+}
+
+fn my_path() -> String {
+    crate::package::lasting_path(&crate::util::exe_path())
 }
 
 /// Runs at every start. The first one turns on starting with Windows; after that it is up
@@ -340,7 +380,7 @@ pub fn prepare_autostart() {
     if first_run {
         Settings::load().save();
     }
-    if first_run || autostart_entry().is_some_and(|e| needs_repair(&e, &crate::util::exe_path(), |p| std::path::Path::new(p).exists())) {
+    if first_run || autostart_entry().is_some_and(|e| needs_repair(&e, &my_path(), |p| std::path::Path::new(p).exists())) {
         set_autostart(true);
     }
 }

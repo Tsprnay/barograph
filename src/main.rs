@@ -8,6 +8,7 @@ mod explorer;
 mod lang;
 mod metrics;
 mod monitors;
+mod package;
 mod placement;
 mod render;
 mod settings;
