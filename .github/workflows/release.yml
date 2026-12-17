@@ -36,11 +36,52 @@ jobs:
         with:
           version: ${{ steps.version.outputs.version }}
 
+      - name: VirusTotal
+        id: virustotal
+        if: steps.version.outputs.new == 'true'
+        shell: bash
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          if [ -z "$VT_API_KEY" ]; then
+            echo "::warning::No VT_API_KEY secret, the release has no VirusTotal link"
+            exit 0
+          fi
+          sha=$(cut -d' ' -f1 dist/Barograph.exe.sha256)
+          if curl -sSf --retry 3 -H "x-apikey: $VT_API_KEY" -F "file=@dist/Barograph.exe" \
+              https://www.virustotal.com/api/v3/files > /dev/null; then
+            echo "link=https://www.virustotal.com/gui/file/$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Upload to VirusTotal failed, the release has no link"
+          fi
+
       - name: Publish
         if: steps.version.outputs.new == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SCAN: ${{ steps.virustotal.outputs.link }}
         run: |
+          notes=()
+          if [ -n "$SCAN" ]; then
+            notes=(--notes "**VirusTotal:** [scan of Barograph.exe]($SCAN)")
+          fi
           gh release create "v$VERSION" dist/* --latest --target "$GITHUB_SHA" \
-            --title "Barograph $VERSION" --generate-notes
+            --title "Barograph $VERSION" --generate-notes "${notes[@]}"
+
+      - name: winget
+        if: steps.version.outputs.new == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            "::warning::No WINGET_TOKEN secret, winget is not updated"
+            exit 0
+          }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          $url = "https://github.com/Tsprnay/barograph/releases/download/v$env:VERSION/Barograph.exe"
+          ./wingetcreate.exe update Tsprnay.Barograph --version $env:VERSION --urls $url --submit --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE) { "::warning::winget was not updated"; exit 1 }

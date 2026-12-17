@@ -1,6 +1,6 @@
 //! Connected monitors: a stable id to remember settings by, and a readable name.
 
-use crate::lang::tr;
+use crate::lang::{t, tr};
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -22,11 +22,11 @@ impl Monitor {
     /// Text for the menu; `number` counts from 1.
     pub fn label(&self, number: usize) -> String {
         let name = match (self.name.as_str(), self.builtin) {
-            ("", true) => tr("Built-in display", "Встроенный экран"),
-            ("", false) => tr("Monitor", "Монитор"),
+            ("", true) => tr(t::BUILTIN_DISPLAY),
+            ("", false) => tr(t::MONITOR),
             (n, _) => n,
         };
-        let main = if self.primary { tr(", main", ", основной") } else { "" };
+        let main = if self.primary { tr(t::MAIN_MONITOR) } else { "" };
         format!("{number}. {name} ({}×{}{main})", self.size.0, self.size.1)
     }
 }

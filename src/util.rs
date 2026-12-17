@@ -1,4 +1,4 @@
-use crate::lang::tr;
+use crate::lang::{t, tr};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -14,9 +14,9 @@ pub fn exe_path() -> String {
 /// Network/disk rate: "0.0 KB/s", "8.4 MB/s", "120 Mbps".
 pub fn rate(bytes_per_sec: f64, bits: bool) -> String {
     let (v, units): (f64, [&str; 3]) = if bits {
-        (bytes_per_sec * 8.0, [tr("Kbps", "Кбит/с"), tr("Mbps", "Мбит/с"), tr("Gbps", "Гбит/с")])
+        (bytes_per_sec * 8.0, [tr(t::KBPS), tr(t::MBPS), tr(t::GBPS)])
     } else {
-        (bytes_per_sec, [tr("KB/s", "КБ/с"), tr("MB/s", "МБ/с"), tr("GB/s", "ГБ/с")])
+        (bytes_per_sec, [tr(t::KB_PER_S), tr(t::MB_PER_S), tr(t::GB_PER_S)])
     };
     // Starts at K even for tiny rates, so the width stays steady.
     let mut v = v / 1000.0;
@@ -38,5 +38,5 @@ pub fn num3(v: f64) -> String {
 }
 
 pub fn gb(bytes: u64) -> String {
-    format!("{:.1} {}", bytes as f64 / (1u64 << 30) as f64, tr("GB", "ГБ"))
+    format!("{:.1} {}", bytes as f64 / (1u64 << 30) as f64, tr(t::GB))
 }

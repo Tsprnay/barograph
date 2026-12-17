@@ -26,7 +26,8 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
 - **Every monitor**: shown on all taskbars, and each can be switched off on its own.
 - **Adapts by itself** to display scale, taskbar height and free space. When app buttons
   need room, the graphs get more compact.
-- **English and Russian**, following the Windows language or set by hand.
+- **English and Russian**, following the Windows language or set by hand. More languages
+  are welcome: see [Translations](#translations).
 
 ## Install
 
@@ -65,9 +66,22 @@ checks at any other time, and none if **Start with Windows** is off.
 
 To check by hand, right-click → **Check for updates**.
 
+A copy installed with winget or Scoop never updates itself; they do it
+(`winget upgrade Tsprnay.Barograph`, `scoop update barograph`). Close Barograph first.
+
 Right-click → **Automatic updates** has three choices: off, releases only (the default), or
 releases and test builds. Each code change on the `dev` branch becomes a test build on the
 [releases page](../../releases); those are newer, but may be unstable.
+
+## Translations
+
+The texts are in [`lang`](lang), one JSON file per language, named by its code: `en.json`,
+`ru.json`, `pt-BR.json`. To add a language, copy `en.json`, translate the values (not the
+keys), set `"name"` to the language's own name, and open a pull request. Keep each `{}`:
+it is where a number goes. A key you leave out shows in English.
+
+With Windows in that language, Barograph picks it by itself; the menu offers every
+language either way.
 
 ## Build
 
@@ -83,7 +97,8 @@ Settings are stored in the registry under `HKCU\Software\Barograph`.
 ## Uninstall
 
 Untick **Start with Windows**, choose **Exit**, then delete the exe and the registry key
-above.
+above. With winget or Scoop, the last step is `winget uninstall Tsprnay.Barograph` or
+`scoop uninstall barograph`.
 
 ## License
 
