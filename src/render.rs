@@ -394,7 +394,6 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         }
     }
 
-    let dash = (3.0 * st.unit).max(2.0);
     // Half the line width, plus a little for antialiasing.
     let half = if classic { 0.6 } else { (0.75 * st.unit).max(0.7) };
     let yof = |val: f32| iy as f32 + ih as f32 - val.clamp(0.0, 1.0) * (ih as f32 - 2.0 * half) - half;
@@ -435,26 +434,40 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
             continue;
         }
 
-        // Value at a horizontal position (0 = left edge, iw = right edge).
-        let at = |px: f32| -> Option<f32> {
-            let back = (iw as f32 - px) / step; // samples back from newest
-            let idx = (v.len() - 1) as f32 - back;
-            if idx < 0.0 {
-                return None;
+        let n = v.len();
+        if n < 2 {
+            continue;
+        }
+        let right = (ix + iw) as f32;
+        // Points sit on pixel centres, so flat stretches stay one crisp pixel row.
+        let pts: Vec<(f32, f32)> = (0..n)
+            .map(|j| ((right - (n - 1 - j) as f32 * step - 1.0).round() + 0.5, (yof(v[j]) - 0.5).round() + 0.5))
+            .collect();
+        let first = pts.iter().rposition(|p| p.0 <= ix as f32).unwrap_or(0);
+
+        if s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic) {
+            // Mean height of the line over each column, so no sample is skipped.
+            let mut area = vec![(0f32, 0f32); iw as usize];
+            for w in pts[first..].windows(2) {
+                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                let from = (x0.max(ix as f32) as i32 - ix).max(0);
+                let to = ((x1.min(right).ceil() as i32) - ix).min(iw);
+                for cx in from..to {
+                    let (a, b) = (x0.max((ix + cx) as f32), x1.min((ix + cx + 1) as f32));
+                    if b > a {
+                        let ym = y0 + (y1 - y0) * ((a + b) / 2.0 - x0) / (x1 - x0);
+                        let e = &mut area[cx as usize];
+                        e.0 += ym * (b - a);
+                        e.1 += b - a;
+                    }
+                }
             }
-            let i0 = idx.floor() as usize;
-            let i1 = (i0 + 1).min(v.len() - 1);
-            let t = idx - i0 as f32;
-            Some(v[i0] * (1.0 - t) + v[i1] * t)
-        };
-        let fill = s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic);
-        for cx in 0..iw {
-            let (Some(a), Some(b)) = (at(cx as f32), at(cx as f32 + 1.0)) else { continue };
-            let (ya, yb) = (yof(a), yof(b));
-            let px = ix + cx;
-            if fill {
-                let top = (ya + yb) / 2.0;
-                let bottom = (iy + ih) as f32;
+            let bottom = (iy + ih) as f32;
+            for (cx, &(sum, width)) in area.iter().enumerate() {
+                if width <= 0.0 {
+                    continue;
+                }
+                let top = sum / width;
                 for ry in (top.floor() as i32).max(iy)..iy + ih {
                     let cov = ((ry + 1) as f32 - top).clamp(0.0, 1.0);
                     let a = if classic {
@@ -464,16 +477,47 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
                         let t = ((ry as f32 + 0.5 - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
                         0.32 * (1.0 - t)
                     };
-                    c.blend(px, ry, col, a * cov);
+                    c.blend(ix + cx as i32, ry, col, a * cov * width);
                 }
             }
-            if s.line == Line::Dashed && ((cx as f32 / dash) as i32) % 2 == 1 {
-                continue;
+        }
+
+        // The line keeps its width on slopes, and dashes are measured along it.
+        // They restart every few samples, so the pattern moves with the data.
+        let (dash_on, dash_period) = (3.5 * st.unit, 6.0 * st.unit);
+        let block = ((4.0 * dash_period / step).ceil() as i64).max(1);
+        let mut cov = vec![0f32; (iw * ih) as usize];
+        let mut along = 0f32;
+        for j in first..n - 1 {
+            if (scroll as i64 - (n - 1 - j) as i64).rem_euclid(block) == 0 {
+                along = 0.0;
             }
-            let (lo, hi) = (ya.min(yb) - half, ya.max(yb) + half);
-            for ry in (lo.floor() as i32).max(iy)..=(hi.ceil() as i32).min(iy + ih - 1) {
-                let cov = ((ry + 1) as f32).min(hi) - (ry as f32).max(lo);
-                c.blend(px, ry, col, cov.clamp(0.0, 1.0));
+            let ((x0, y0), (x1, y1)) = (pts[j], pts[j + 1]);
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len2 = dx * dx + dy * dy;
+            let len = len2.sqrt();
+            let px0 = ((x0.min(x1) - half - 1.0).floor() as i32).max(ix);
+            let px1 = ((x0.max(x1) + half + 1.0).ceil() as i32).min(ix + iw);
+            let py0 = ((y0.min(y1) - half - 1.0).floor() as i32).max(iy);
+            let py1 = ((y0.max(y1) + half + 1.0).ceil() as i32).min(iy + ih);
+            for py in py0..py1 {
+                for px in px0..px1 {
+                    let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let t = (((cx - x0) * dx + (cy - y0) * dy) / len2).clamp(0.0, 1.0);
+                    let d = (cx - x0 - t * dx).hypot(cy - y0 - t * dy);
+                    let a = (half + 0.5 - d).clamp(0.0, 1.0);
+                    if a <= 0.0 || (s.line == Line::Dashed && (along + t * len) % dash_period >= dash_on) {
+                        continue;
+                    }
+                    let k = ((py - iy) * iw + px - ix) as usize;
+                    cov[k] = cov[k].max(a);
+                }
+            }
+            along += len;
+        }
+        for (k, &a) in cov.iter().enumerate() {
+            if a > 0.0 {
+                c.blend(ix + k as i32 % iw, iy + k as i32 / iw, col, a);
             }
         }
     }

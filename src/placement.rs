@@ -1,179 +1,85 @@
 //! Where the strip goes along the taskbar. Pure logic, no Win32.
 //!
-//! Other apps' taskbar widgets often step past whatever touches the notification
-//! area. If we did the same, whoever came back first after a restart or a hide would
-//! take the spot and the two would swap sides. So the strip never competes for it: it
-//! keeps room ("reserve") for the widgets it finds there.
-//!
-//! The reserve follows the widgets by itself. It grows soon after a widget needs
-//! room, and shrinks only once the widget has been away for a while, so a restart
-//! does not move anything.
+//! The strip sits close to the tray, or close to the nearest widget of another app
+//! when that one is in the way. Dragging picks which widgets it stands behind.
 
 use std::time::{Duration, Instant};
 
 /// (start, end) along the bar.
 pub type Span = (i32, i32);
 
-#[derive(Clone, Copy, Debug)]
-pub struct Widget {
-    /// Window handle, only compared.
-    pub id: isize,
-    pub span: Span,
+/// Free place for the strip.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Slot {
+    pub end: i32,
+    /// Widgets between this place and the tray.
+    pub behind: usize,
 }
 
-/// A new need must hold this long, so a widget caught mid-move does not push us.
-const GROW_AFTER: Duration = Duration::from_secs(3);
-/// A widget we left room for is gone: long enough for an app to restart or update.
-const GONE_AFTER: Duration = Duration::from_secs(60);
-/// Still there, only narrower (a hidden icon, fewer digits): not worth moving for soon.
-const NARROWER_AFTER: Duration = Duration::from_secs(600);
-/// Time a widget gets to move to the tray side once we made room for it.
-const SWAP_TIME: Duration = Duration::from_secs(5);
-
-pub struct Geometry {
-    /// Where a strip right next to the tray would end.
-    pub edge: i32,
-    /// Length of our strip.
-    pub along: i32,
-    /// Our current span, None before the first placement.
-    pub mine: Option<Span>,
-    /// Distance from `edge` the user dragged the strip to.
-    pub offset: i32,
-    /// How far apart two widgets may be and still count as side by side.
-    pub tolerance: i32,
-    pub gap: i32,
-}
-
-struct Need {
-    room: i32,
-    /// How many widgets that room is for.
-    count: usize,
-    /// Widgets on our far side that were only pushed there because we sat at the tray.
-    behind: Vec<isize>,
-}
-
-fn need(g: &Geometry, widgets: &[Widget], fixed: &[isize]) -> Need {
-    let mut left = widgets.to_vec();
-    let mut behind = Vec::new();
-    let mut cursor = g.edge;
-    let mut room = 0;
-    let mut count = 0;
-    let mut past_us = false;
-    loop {
-        let touches = |s: Span| s.1 >= cursor - g.tolerance && s.0 < cursor;
-        if let Some(i) = left.iter().position(|w| touches(w.span) && !(past_us && fixed.contains(&w.id))) {
-            let w = left.swap_remove(i);
-            room += w.span.1 - w.span.0 + g.gap;
-            cursor = w.span.0;
-            count += 1;
-            if past_us {
-                behind.push(w.id);
-            }
-        } else if room == 0 && !past_us && g.mine.is_some_and(touches) {
-            past_us = true;
-            cursor = g.mine.unwrap().0;
-        } else {
-            break;
+/// Every place where a strip of length `along` fits, from the tray outwards.
+/// `edge` is where a strip right next to the tray would end.
+pub fn slots(edge: i32, along: i32, gap: i32, widgets: &[Span]) -> Vec<Slot> {
+    let mut spans: Vec<Span> = widgets.iter().copied().filter(|s| s.0 < edge).collect();
+    spans.sort_by_key(|s| std::cmp::Reverse(s.1));
+    let mut out = Vec::new();
+    let mut end = edge;
+    for (behind, s) in spans.iter().enumerate() {
+        if s.1 + gap + along <= end {
+            out.push(Slot { end, behind });
         }
+        end = end.min(s.0 - gap);
     }
-    // With less than this between us and the tray, polite widgets would still take us
-    // for a neighbour of the tray and jump over us.
-    if room > 0 {
-        room = room.max(g.tolerance);
-    }
-    // The rest are elsewhere on the bar; they only matter if we would cover them.
-    let from = g.offset.max(room);
-    let mut end = g.edge - from;
-    while let Some(a) = left.iter().map(|w| w.span).filter(|s| s.0 < end && s.1 > end - g.along).map(|s| s.0).min() {
-        end = a - g.gap;
-        count += 1;
-    }
-    let cleared = g.edge - end;
-    Need { room: if cleared > from { cleared } else { room }, count, behind }
+    out.push(Slot { end, behind: spans.len() });
+    out
 }
 
-/// Room kept free between the tray and one strip.
+/// The place for a strip the user put behind `order` widgets. With fewer widgets
+/// there now, it closes up towards the tray.
+pub fn choose(slots: &[Slot], order: usize) -> i32 {
+    slots.iter().find(|s| s.behind >= order).or(slots.last()).map_or(0, |s| s.end)
+}
+
+/// The place closest to where a dragged strip was let go.
+pub fn nearest(slots: &[Slot], end: i32) -> Option<Slot> {
+    slots.iter().copied().min_by_key(|s| (s.end - end).abs())
+}
+
+/// Something is in the way: a widget caught mid-move gets this long to finish.
+const BLOCKED_AFTER: Duration = Duration::from_secs(2);
+/// Room was freed: long enough for an app that restarts to come back.
+const FREED_AFTER: Duration = Duration::from_secs(5);
+
+/// Moves the strip to a new place only once that place has held for a moment.
+/// Works with the distance from the tray, so the strip follows the tray at once.
 #[derive(Default)]
-pub struct Reserve {
-    pub room: i32,
-    count: usize,
-    grow: Option<(i32, Instant)>,
-    /// Largest need seen since it dropped below `room`, the widget count, since when.
-    shrink: Option<(i32, usize, Instant)>,
-    /// Widgets we just made room for, and since when.
-    yielded: Option<(Vec<isize>, Instant)>,
-    /// Widgets that did not take the room: they stay where they are.
-    fixed: Vec<isize>,
+pub struct Settle {
+    distance: Option<i32>,
+    pending: Option<(i32, Instant)>,
 }
 
-impl Reserve {
-    pub fn new(room: i32) -> Reserve {
-        Reserve { room, ..Default::default() }
-    }
-
-    /// Looks at the widgets again; returns true if `room` changed.
-    pub fn update(&mut self, g: &Geometry, widgets: &[Widget], now: Instant) -> bool {
-        self.fixed.retain(|id| widgets.iter().any(|w| w.id == *id));
-        let mut settle_now = g.mine.is_none();
-
-        if let Some((ids, since)) = self.yielded.take() {
-            if now.duration_since(since) < SWAP_TIME {
-                self.yielded = Some((ids, since));
-                return false;
-            }
-            let our_end = g.edge - g.offset.max(self.room);
-            for w in widgets.iter().filter(|w| ids.contains(&w.id) && w.span.0 < our_end) {
-                self.fixed.push(w.id);
-                settle_now = true; // take the room back
-            }
-        }
-
-        let n = need(g, widgets, &self.fixed);
-        if n.room > self.room {
-            self.shrink = None;
-            let since = match self.grow {
-                Some((room, t)) if room == n.room => t,
-                _ => now,
-            };
-            self.grow = Some((n.room, since));
-            if !settle_now && now.duration_since(since) < GROW_AFTER {
-                return false;
-            }
-            self.grow = None;
-            self.room = n.room;
-            self.count = n.count;
-            if !n.behind.is_empty() {
-                self.yielded = Some((n.behind, now));
-            }
-            return true;
-        }
-        self.grow = None;
-        if n.room == self.room {
-            self.count = n.count;
-            self.shrink = None;
-            return false;
-        }
-        // At the first placement a smaller need may just mean the others have not
-        // started yet, so only a widget that refused the room shrinks it at once.
-        if settle_now && g.mine.is_some() {
-            self.shrink = None;
-            self.room = n.room;
-            self.count = n.count;
-            return true;
-        }
-        let (most, since) = match self.shrink {
-            Some((most, count, t)) if count == n.count => (most.max(n.room), t),
-            _ => (n.room, now),
+impl Settle {
+    /// Returns the distance from the tray to use now.
+    pub fn update(&mut self, target: i32, now: Instant) -> i32 {
+        let Some(current) = self.distance else {
+            self.distance = Some(target);
+            return target;
         };
-        self.shrink = Some((most, n.count, since));
-        let gone = n.count < self.count || n.room == 0;
-        if now.duration_since(since) < if gone { GONE_AFTER } else { NARROWER_AFTER } {
-            return false;
+        if target == current {
+            self.pending = None;
+            return current;
         }
-        self.shrink = None;
-        self.room = most;
-        self.count = n.count;
-        true
+        let since = match self.pending {
+            Some((t, since)) if t == target => since,
+            _ => now,
+        };
+        let wait = if target < current { FREED_AFTER } else { BLOCKED_AFTER };
+        if now.duration_since(since) >= wait {
+            self.distance = Some(target);
+            self.pending = None;
+            return target;
+        }
+        self.pending = Some((target, since));
+        current
     }
 }
 
@@ -228,9 +134,9 @@ mod tests {
     struct Sim {
         tray: i32,
         now: Instant,
-        reserve: Reserve,
+        settle: Settle,
+        order: usize,
         mine: Option<Span>,
-        offset: i32,
         /// Steps past anything touching the tray, like many widgets do.
         polite: Option<(i32, Span)>,
         fixed: Option<Span>,
@@ -238,8 +144,8 @@ mod tests {
     }
 
     impl Sim {
-        fn new(room: i32) -> Sim {
-            Sim { tray: 3188, now: Instant::now(), reserve: Reserve::new(room), mine: None, offset: 0, polite: None, fixed: None, moves: 0 }
+        fn new() -> Sim {
+            Sim { tray: 3188, now: Instant::now(), settle: Settle::default(), order: 0, mine: None, polite: None, fixed: None, moves: 0 }
         }
 
         fn polite(&mut self, width: i32) {
@@ -259,15 +165,15 @@ mod tests {
             }
         }
 
+        fn widgets(&self) -> Vec<Span> {
+            self.polite.map(|p| p.1).into_iter().chain(self.fixed).collect()
+        }
+
         fn run(&mut self, seconds: u32) {
             for _ in 0..seconds * 2 {
-                let mut widgets = Vec::new();
-                widgets.extend(self.polite.map(|(_, span)| Widget { id: 1, span }));
-                widgets.extend(self.fixed.map(|span| Widget { id: 2, span }));
                 let edge = self.tray - 2;
-                let g = Geometry { edge, along: WIDTH, mine: self.mine, offset: self.offset, tolerance: 24, gap: 2 };
-                self.reserve.update(&g, &widgets, self.now);
-                let end = edge - self.offset.max(self.reserve.room);
+                let target = edge - choose(&slots(edge, WIDTH, 2, &self.widgets()), self.order);
+                let end = edge - self.settle.update(target, self.now);
                 let mine = Some((end - WIDTH, end));
                 if self.mine.is_some() && self.mine != mine {
                     self.moves += 1;
@@ -278,6 +184,12 @@ mod tests {
             }
         }
 
+        fn drop_at(&mut self, end: i32) {
+            let edge = self.tray - 2;
+            self.order = nearest(&slots(edge, WIDTH, 2, &self.widgets()), end).unwrap().behind;
+            self.settle = Settle::default();
+        }
+
         fn end(&self) -> i32 {
             self.mine.unwrap().1
         }
@@ -285,128 +197,130 @@ mod tests {
 
     #[test]
     fn alone_sits_at_the_tray() {
-        let mut s = Sim::new(0);
+        let mut s = Sim::new();
         s.run(120);
         assert_eq!((s.end(), s.moves), (3186, 0));
     }
 
     #[test]
     fn widget_already_there() {
-        let mut s = Sim::new(0);
+        let mut s = Sim::new();
         s.polite(100);
-        s.run(1000);
+        s.run(100);
         assert_eq!((s.end(), s.moves), (3084, 0));
     }
 
     #[test]
-    fn widget_started_later_gets_the_tray_side() {
-        let mut s = Sim::new(0);
+    fn widget_started_later_goes_behind() {
+        let mut s = Sim::new();
         s.run(10);
         s.polite(100);
-        assert_eq!(s.polite.unwrap().1, (2757, 2857)); // pushed behind us
-        s.run(1000);
-        assert_eq!(s.polite.unwrap().1, (3086, 3186));
-        assert_eq!((s.end(), s.moves), (3084, 1));
+        s.run(100);
+        assert_eq!(s.polite.unwrap().1, (2757, 2857));
+        assert_eq!((s.end(), s.moves), (3186, 0));
     }
 
     #[test]
-    fn widget_restart_moves_nothing() {
-        let mut s = Sim::new(102);
+    fn widget_closed_frees_the_room() {
+        let mut s = Sim::new();
         s.polite(100);
         s.run(60);
         s.polite = None;
-        s.run(40);
-        s.polite(100);
-        s.run(1000);
-        assert_eq!(s.polite.unwrap().1, (3086, 3186));
-        assert_eq!((s.end(), s.moves), (3084, 0));
-    }
-
-    #[test]
-    fn widget_removed_frees_the_room() {
-        let mut s = Sim::new(0);
-        s.polite(100);
-        s.run(60);
-        s.polite = None;
-        s.run(70);
+        s.run(3);
+        assert_eq!(s.moves, 0);
+        s.run(10);
         assert_eq!((s.end(), s.moves), (3186, 1));
     }
 
     #[test]
+    fn quick_restart_moves_nothing() {
+        let mut s = Sim::new();
+        s.polite(100);
+        s.run(60);
+        s.polite = None;
+        s.run(3);
+        s.polite(100);
+        s.run(100);
+        assert_eq!((s.end(), s.moves), (3084, 0));
+    }
+
+    #[test]
     fn widget_width_changes() {
-        let mut s = Sim::new(0);
+        let mut s = Sim::new();
         s.polite(100);
         s.run(10);
         s.polite(160);
-        s.run(10);
+        s.run(1);
+        assert_eq!(s.moves, 0);
+        s.run(5);
         assert_eq!((s.end(), s.moves), (3024, 1));
-        // Briefly narrower: stay. For good: follow.
         s.polite(100);
-        s.run(120);
-        assert_eq!(s.moves, 1);
-        s.run(600);
+        s.run(10);
         assert_eq!((s.end(), s.moves), (3084, 2));
     }
 
     #[test]
     fn widget_that_does_not_move() {
-        // Where we would go: step past it, once.
-        let mut s = Sim::new(0);
+        // In the way: step past it.
+        let mut s = Sim::new();
         s.run(5);
         s.fixed = Some((3000, 3100));
-        s.run(2000);
+        s.run(100);
         assert_eq!((s.end(), s.moves), (2998, 1));
-        // Right behind us: we offer the tray side, it stays, we return for good.
-        let mut s = Sim::new(0);
+        // Not in the way: ignored.
+        let mut s = Sim::new();
         s.run(5);
-        s.fixed = Some((2757, 2857));
-        s.run(2000);
-        assert_eq!((s.end(), s.moves), (3186, 2));
-        // Far away: ignored.
-        let mut s = Sim::new(0);
-        s.run(5);
-        s.fixed = Some((100, 200));
-        s.run(2000);
+        s.fixed = Some((2500, 2600));
+        s.run(100);
         assert_eq!((s.end(), s.moves), (3186, 0));
     }
 
     #[test]
-    fn one_of_two_widgets_removed() {
-        let mut s = Sim::new(0);
+    fn gap_between_widgets_is_used_when_it_fits() {
+        let mut s = Sim::new();
+        s.fixed = Some((2600, 2700));
         s.polite(100);
+        s.run(10);
+        assert_eq!(s.end(), 3084);
+        s.fixed = Some((2700, 2800));
+        s.run(10);
+        assert_eq!(s.end(), 2698);
+    }
+
+    #[test]
+    fn dragged_behind_a_widget() {
+        let mut s = Sim::new();
+        s.fixed = Some((2500, 2600));
         s.run(5);
-        s.fixed = Some((2900, 2960));
-        s.run(10);
-        assert_eq!((s.end(), s.moves), (2898, 1));
+        s.drop_at(2300);
+        s.run(5);
+        assert_eq!(s.end(), 2498);
+        // Gone: closes up to the tray. Back: behind it again.
         s.fixed = None;
-        s.run(50);
-        assert_eq!(s.moves, 1);
-        s.run(20);
-        assert_eq!((s.end(), s.moves), (3084, 2));
+        s.run(10);
+        assert_eq!(s.end(), 3186);
+        s.fixed = Some((2500, 2600));
+        s.run(10);
+        assert_eq!(s.end(), 2498);
+        // Dragged back to the tray.
+        s.drop_at(3100);
+        s.run(5);
+        assert_eq!(s.end(), 3186);
     }
 
     #[test]
-    fn dragged_strip_stays_where_the_user_put_it() {
-        let mut s = Sim::new(0);
-        s.offset = 400;
-        s.polite(100);
-        s.run(60);
-        s.polite = None;
-        s.run(2000);
-        assert_eq!((s.end(), s.moves), (2786, 0));
-    }
-
-    #[test]
-    fn tray_resize_keeps_the_order() {
-        let mut s = Sim::new(0);
+    fn follows_the_tray() {
+        let mut s = Sim::new();
         s.polite(100);
         s.run(10);
+        let moves = s.moves;
         for tray in [3150, 3000, 3260, 3188] {
             s.tray = tray;
-            s.run(30);
+            s.run(1);
             assert_eq!(s.polite.unwrap().1, (tray - 102, tray - 2));
             assert_eq!(s.end(), tray - 104);
         }
+        assert_eq!(s.moves, moves + 4);
     }
 
     #[test]

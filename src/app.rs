@@ -1,9 +1,8 @@
 //! The strip that lives inside the taskbar, its hover card, and the hidden host window.
 //!
 //! The strip is a layered child window of Shell_TrayWnd (one more per secondary
-//! taskbar if enabled). It is anchored to the
-//! left of the notification area and leaves the spot next to it to other apps'
-//! taskbar widgets (see placement.rs), so the order never changes by itself.
+//! taskbar if enabled). It sits left of the notification area, close to it or to
+//! other apps' taskbar widgets in the way (see placement.rs).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,7 +12,7 @@ use crate::explorer::{Clock, Locator};
 use crate::lang::{self, fill, t, tr};
 use crate::metrics::{Data, Sample, Sampler};
 use crate::monitors::{self, Monitor};
-use crate::placement::{Fit, Geometry, Reserve, Widget};
+use crate::placement::{self, Fit, Settle, Slot, Span};
 use crate::render::{self, Canvas, FontKey, GraphStyle, Kind, Line, Rgb, Series, Text};
 use crate::settings::{self, Display, Metric, Settings, Updates};
 use crate::{package, updater};
@@ -115,8 +114,9 @@ struct Strip {
     size: (i32, i32),
     pos: (i32, i32),
     tiles: Vec<Tile>,
-    /// Room left for other apps' widgets next to the tray.
-    reserve: Reserve,
+    settle: Settle,
+    /// Free places along the bar, as last seen.
+    slots: Vec<Slot>,
     fit: Fit,
     /// What is drawn now: the chosen look or a more compact one.
     look: Display,
@@ -138,7 +138,9 @@ struct Drag {
     strip: HWND,
     vertical: bool,
     start: POINT,
-    start_offset: i32,
+    /// Where the strip ended when the drag began, and where it ends now.
+    start_end: i32,
+    end: i32,
     dpi: u32,
     moved: bool,
 }
@@ -393,7 +395,8 @@ impl App {
                 size: (0, 0),
                 pos: (i32::MIN, i32::MIN),
                 tiles: Vec::new(),
-                reserve: Reserve::default(),
+                settle: Settle::default(),
+                slots: Vec::new(),
                 fit: Fit::default(),
                 look: self.settings.display,
                 shown: Vec::new(),
@@ -547,8 +550,7 @@ impl App {
         self.strips[i].dpi = dpi;
         self.strips[i].vertical = vertical;
         if changed_mode {
-            let saved = self.settings.monitor(&self.strips[i].monitor).reserve;
-            self.strips[i].reserve = Reserve::new(px(saved, dpi));
+            self.strips[i].settle = Settle::default();
             self.strips[i].pos = (i32::MIN, i32::MIN);
         }
         // All looks from the chosen one to the most compact; a column has only the first.
@@ -580,13 +582,22 @@ impl App {
         let mut along = if vertical { h } else { w };
         let limit = if vertical { bh } else { bw };
         let edge = tray_edge - p(2);
-        self.update_reserve(i, edge, along, origin);
-        let end = edge - self.distance(i);
-        if !vertical && self.drag.is_none() {
-            let apps_end = parts.and_then(|p| p.apps).map(|r| r.right - origin.x);
-            let dragged = self.distance(i) > self.strips[i].reserve.room;
-            // Dragged to the other side of the buttons: they are not in the way there.
-            let space = apps_end.filter(|a| !dragged || *a < end).map(|a| end - a - p(4));
+        let dragged = self.drag.as_ref().filter(|d| d.strip == hwnd && d.moved).map(|d| d.end);
+        let end = match dragged {
+            Some(end) => end,
+            None => {
+                let widgets = self.foreign_widgets(bar, origin, vertical);
+                let slots = placement::slots(edge, along, p(2), &widgets);
+                let order = self.settings.monitor(&self.strips[i].monitor).order as usize;
+                let s = &mut self.strips[i];
+                let distance = s.settle.update(edge - placement::choose(&slots, order), Instant::now());
+                s.slots = slots;
+                edge - distance
+            }
+        };
+        if !vertical && dragged.is_none() {
+            // Buttons wholly on the far side of the strip are not in the way.
+            let space = parts.and_then(|p| p.apps).filter(|r| r.left - origin.x < end).map(|r| end - (r.right - origin.x) - p(4));
             if self.strips[i].fit.update(&widths, space, p(24), Instant::now()) {
                 (w, h) = self.layout(i, bw, bh, looks[self.strips[i].fit.level]);
                 along = w;
@@ -612,44 +623,9 @@ impl App {
         resized
     }
 
-    /// Distance from the tray to strip `i`: where the user put it, but never on the
-    /// room left for other widgets.
-    fn distance(&self, i: usize) -> i32 {
-        let s = &self.strips[i];
-        px(self.settings.monitor(&s.monitor).offset, s.dpi).max(s.reserve.room)
-    }
-
-    /// Fits the room left for other apps' widgets to the ones there now.
-    fn update_reserve(&mut self, i: usize, edge: i32, along: i32, origin: POINT) {
-        if self.drag.is_some() {
-            return;
-        }
-        let s = &self.strips[i];
-        let dpi = s.dpi;
-        let widgets = self.foreign_widgets(s.bar, origin, s.vertical);
-        let offset = self.settings.monitor(&s.monitor).offset;
-        let placed = s.pos.0 != i32::MIN;
-        let g = Geometry {
-            edge,
-            along,
-            mine: placed.then(|| if s.vertical { (s.pos.1, s.pos.1 + s.size.1) } else { (s.pos.0, s.pos.0 + s.size.0) }),
-            offset: px(offset, dpi),
-            tolerance: px(24, dpi),
-            gap: px(2, dpi),
-        };
-        let s = &mut self.strips[i];
-        if s.reserve.update(&g, &widgets, Instant::now()) {
-            // Remembered so that after a reboot the spot is free whoever starts first.
-            let d = dpi as i32;
-            let saved = (s.reserve.room * 96 + d - 1) / d;
-            self.settings.monitor_mut(&s.monitor).reserve = saved;
-            self.settings.save();
-        }
-    }
-
     /// Other apps' widgets on the bar: visible windows that belong neither to Explorer
     /// nor to us, either inside the taskbar or floating over it.
-    fn foreign_widgets(&self, bar: HWND, origin: POINT, vertical: bool) -> Vec<Widget> {
+    fn foreign_widgets(&self, bar: HWND, origin: POINT, vertical: bool) -> Vec<Span> {
         let explorer = hwnd_pid(bar);
         let me = unsafe { GetCurrentProcessId() };
         let b = window_rect(bar);
@@ -669,7 +645,7 @@ impl App {
             let (len, across) = if vertical { (span.1 - span.0, r.right - r.left) } else { (span.1 - span.0, r.bottom - r.top) };
             // Skips helper windows of a few pixels and anything too long for a widget.
             if len >= 8 && across >= 8 && len <= bar_len / 3 && !cloaked(w) {
-                out.push(Widget { id: w as isize, span });
+                out.push(span);
             }
         };
         unsafe {
@@ -692,7 +668,7 @@ impl App {
         // Explorer's Widgets button sits next to the tray when the taskbar is aligned left.
         if let Some(r) = self.locator.get(bar as isize).and_then(|p| p.widgets) {
             let span = if vertical { (r.top - origin.y, r.bottom - origin.y) } else { (r.left - origin.x, r.right - origin.x) };
-            out.push(Widget { id: -1, span });
+            out.push(span);
         }
         out
     }
@@ -1022,15 +998,13 @@ impl App {
             if started {
                 d.moved = true;
             }
-            // Offset grows as the strip moves away from the tray (left / up).
-            let off = (d.start_offset - delta * 96 / d.dpi as i32).clamp(0, 4000);
+            d.end = d.start_end + delta;
             let (moved, strip) = (d.moved, d.strip);
             if started {
                 self.hover = None;
                 self.hide_card();
             }
             if moved && let Some(i) = self.strip_index(strip) {
-                self.settings.monitor_mut(&self.strips[i].monitor).offset = off;
                 self.place(i);
             }
             return;
@@ -1081,11 +1055,13 @@ impl App {
         let s = &self.strips[i];
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
+        let end = if s.vertical { s.pos.1 + s.size.1 } else { s.pos.0 + s.size.0 };
         self.drag = Some(Drag {
             strip: hwnd,
             vertical: s.vertical,
             start: pt,
-            start_offset: self.distance(i) * 96 / s.dpi as i32,
+            start_end: end,
+            end,
             dpi: s.dpi,
             moved: false,
         });
@@ -1099,11 +1075,22 @@ impl App {
             unsafe { ReleaseCapture() };
         }
         if d.moved {
-            self.settings.save();
+            self.drop_strip(d);
             false
         } else {
             true
         }
+    }
+
+    /// A dragged strip goes to the free place closest to where it was let go.
+    fn drop_strip(&mut self, d: Drag) {
+        let Some(i) = self.strip_index(d.strip) else { return };
+        if let Some(slot) = placement::nearest(&self.strips[i].slots, d.end) {
+            self.settings.monitor_mut(&self.strips[i].monitor).order = slot.behind as u32;
+            self.settings.save();
+        }
+        self.strips[i].settle = Settle::default();
+        self.place(i);
     }
 
     fn build_menu(&mut self) -> HMENU {
@@ -1234,7 +1221,7 @@ impl App {
             sub(menu, langs, &if title == english { title.to_string() } else { format!("{title} / {english}") });
 
             sep(menu);
-            add(menu, CMD_RESET_POS, tr(t::RESET_POSITION), false, false, self.strips.iter().any(|s| s.reserve.room != 0 || st.monitor(&s.monitor).offset != 0));
+            add(menu, CMD_RESET_POS, tr(t::RESET_POSITION), false, false, self.strips.iter().any(|s| st.monitor(&s.monitor).order != 0));
             add(menu, CMD_TASKMGR, tr(t::OPEN_TASK_MANAGER), false, false, true);
             add(menu, CMD_AUTOSTART, tr(t::START_WITH_WINDOWS), settings::autostart_enabled(), false, true);
             sep(menu);
@@ -1257,13 +1244,9 @@ impl App {
             }
             CMD_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
             CMD_RESET_POS => {
-                // The room for other widgets is measured again from what is there now.
                 for s in &mut self.strips {
-                    let m = st.monitor_mut(&s.monitor);
-                    m.offset = 0;
-                    m.reserve = 0;
-                    s.reserve = Reserve::default();
-                    s.pos = (i32::MIN, i32::MIN);
+                    st.monitor_mut(&s.monitor).order = 0;
+                    s.settle = Settle::default();
                 }
             }
             _ if (CMD_STYLE..CMD_STYLE + Kind::ALL.len() as u32).contains(&id) => st.style = id - CMD_STYLE,
@@ -1373,10 +1356,9 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_CAPTURECHANGED => {
                 with_app(|a| {
-                    if a.drag.as_ref().is_some_and(|d| d.moved) {
-                        a.settings.save();
+                    if let Some(d) = a.drag.take().filter(|d| d.moved) {
+                        a.drop_strip(d);
                     }
-                    a.drag = None;
                 });
                 return 0;
             }
