@@ -1,5 +1,7 @@
 # Barograph
 
+[![Taskbar Widgets v1](https://img.shields.io/badge/taskbar_widgets-v1-2b6cb0)](https://github.com/Tsprnay/taskbar-widgets-protocol)
+
 CPU, memory, disk, network and GPU graphs right on the Windows taskbar.
 
 ![Graphs on the taskbar](docs/images/strip.png)
@@ -24,6 +26,9 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
   ![Hover card](docs/images/card.png)
 
 - **Every monitor**: shown on all taskbars, and each can be switched off on its own.
+- **Shares the taskbar**: stands next to other widgets that support the
+  [Taskbar Widgets protocol](https://github.com/Tsprnay/taskbar-widgets-protocol), in the
+  order you set, and gives up room when space runs short.
 - **Adapts by itself** to display scale, taskbar height and free space. When app buttons
   need room, the graphs get more compact.
 - **English and Russian**, following the Windows language or set by hand. More languages
@@ -49,7 +54,7 @@ The exe is not code-signed, so Windows may show a SmartScreen warning on first s
 |---|---|
 | Right-click | Menu with all settings |
 | Click | Opens Task Manager |
-| Drag | Moves the graphs along the taskbar |
+| Drag | Moves the graphs along the taskbar, except next to protocol widgets |
 | Hover | Shows details |
 
 ## Light on resources
