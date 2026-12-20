@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Tsprnay/barograph"
 
 [dependencies]
+taskbar-widgets = "1"
 # Only for UI Automation and JSON, which are COM and not in windows-sys.
 windows = { version = "0.62", features = [
     "Data_Json",

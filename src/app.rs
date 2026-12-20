@@ -2,7 +2,8 @@
 //!
 //! The strip is a layered child window of Shell_TrayWnd (one more per secondary
 //! taskbar if enabled). It sits left of the notification area, close to it or to
-//! other apps' taskbar widgets in the way (see placement.rs).
+//! other apps' taskbar widgets in the way (see placement.rs). Widgets that support the
+//! Taskbar Widgets protocol share the taskbar by its layout instead (see protocol.rs).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use crate::lang::{self, fill, t, tr};
 use crate::metrics::{Data, Sample, Sampler};
 use crate::monitors::{self, Monitor};
 use crate::placement::{self, Fit, Settle, Slot, Span};
+use crate::protocol::{Protocol, Spot};
 use crate::render::{self, Canvas, FontKey, GraphStyle, Kind, Line, Rgb, Series, Text};
 use crate::settings::{self, Display, Metric, Settings, Updates};
 use crate::{package, updater};
@@ -28,6 +30,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_SAMPLE: u32 = WM_APP + 1;
+const WM_PROTOCOL: u32 = WM_APP + 2;
 const TIMER_RECONCILE: usize = 1;
 const TIMER_CARD: usize = 2;
 /// Looking after the strips is done along with a sample, to wake up less often. The
@@ -108,6 +111,12 @@ struct Strip {
     bar: HWND,
     /// Id of the monitor its taskbar is on.
     monitor: String,
+    /// The same monitor's name in the protocol.
+    name: String,
+    /// Logical width wanted and least width, for the protocol; None on a vertical taskbar.
+    want: Option<(u32, u32)>,
+    /// Placed by the protocol, so not dragged.
+    placed: bool,
     created: Instant,
     dpi: u32,
     vertical: bool,
@@ -134,6 +143,12 @@ fn px(v: i32, dpi: u32) -> i32 {
     (v as i64 * dpi as i64 / 96) as i32
 }
 
+/// Logical pixels for a room at least `physical` wide. The protocol rounds each edge of
+/// a room on its own, which can take a pixel off, hence the one extra.
+fn logical(physical: i32, dpi: u32) -> u32 {
+    ((physical.max(0) as u32 + 1) * 96).div_ceil(dpi)
+}
+
 struct Drag {
     strip: HWND,
     vertical: bool,
@@ -143,6 +158,8 @@ struct Drag {
     end: i32,
     dpi: u32,
     moved: bool,
+    /// False when the protocol places the strip: then it is only a click.
+    movable: bool,
 }
 
 struct Hover {
@@ -159,6 +176,7 @@ pub struct App {
     strips: Vec<Strip>,
     monitors: Vec<Monitor>,
     locator: Locator,
+    protocol: Protocol,
     text: Text,
     /// Widths of the widest texts by metric, DPI, units and whether on the graph.
     widths: HashMap<(Metric, u32, bool, bool), i32>,
@@ -389,6 +407,9 @@ impl App {
                 hwnd,
                 bar,
                 monitor,
+                name: taskbar_widgets::monitor_name(unsafe { MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) }),
+                want: None,
+                placed: false,
                 created: Instant::now(),
                 dpi: 0, // unknown until placed
                 vertical: false,
@@ -412,6 +433,12 @@ impl App {
                 self.paint(i);
             }
         }
+        self.send_wants();
+    }
+
+    /// Tells the protocol the widths of the strips there are now.
+    fn send_wants(&self) {
+        self.protocol.want(self.strips.iter().filter_map(|s| s.want.map(|w| (s.name.clone(), w))).collect());
     }
 
     /// Lays out tiles in the given look for the taskbar's size; returns the strip size.
@@ -564,6 +591,32 @@ impl App {
         let parts = self.locator.get(bar as isize);
         let p = |v| px(v, dpi);
 
+        // The protocol knows only horizontal taskbars.
+        let (most, least) = (widths.iter().max().copied().unwrap_or(0), widths.iter().min().copied().unwrap_or(0));
+        self.strips[i].want = (!vertical).then(|| (logical(most, dpi), logical(least, dpi)));
+        self.send_wants();
+        let spot = if vertical { Spot::Unknown } else { self.protocol.spot(bar as isize) };
+        self.strips[i].placed = matches!(spot, Spot::At(..));
+        match spot {
+            Spot::Unknown => {}
+            Spot::Hidden => {
+                let s = &mut self.strips[i];
+                if s.pos != (i32::MIN, i32::MIN) {
+                    s.pos = (i32::MIN, i32::MIN);
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return false;
+            }
+            // The room the shared layout gave the strip: the widest look that fits, next
+            // to the tray side of it. Narrows at once, widens only after a while.
+            Spot::At(left, right) => {
+                if self.strips[i].fit.update(&widths, Some(right - left), 0, Instant::now()) {
+                    (w, h) = self.layout(i, bw, bh, looks[self.strips[i].fit.level]);
+                }
+                return self.show(i, (right - origin.x - w, 0), (w, h), changed_mode);
+            }
+        }
+
         // Anchor: just before the notification area, or the clock where there is none.
         let (far, far_end) = if vertical { (origin.y, bh) } else { (origin.x, bw) };
         let tray_edge = match tray_window(bar) {
@@ -604,8 +657,13 @@ impl App {
             }
         }
         let start = end.clamp(along, limit) - along;
-        let (x, y) = if vertical { (0, start) } else { (start, 0) };
+        let pos = if vertical { (0, start) } else { (start, 0) };
+        self.show(i, pos, (w, h), changed_mode)
+    }
 
+    /// Moves strip `i` to `(x, y)` in its taskbar; returns true if its size changed.
+    fn show(&mut self, i: usize, (x, y): (i32, i32), (w, h): (i32, i32), changed_mode: bool) -> bool {
+        let (bar, hwnd) = (self.strips[i].bar, self.strips[i].hwnd);
         let s = &mut self.strips[i];
         let resized = s.size != (w, h) || changed_mode;
         if changed_mode {
@@ -994,7 +1052,7 @@ impl App {
             let mut pt = POINT { x: 0, y: 0 };
             unsafe { GetCursorPos(&mut pt) };
             let delta = if d.vertical { pt.y - d.start.y } else { pt.x - d.start.x };
-            let started = !d.moved && delta.abs() >= px(4, d.dpi);
+            let started = d.movable && !d.moved && delta.abs() >= px(4, d.dpi);
             if started {
                 d.moved = true;
             }
@@ -1064,6 +1122,7 @@ impl App {
             end,
             dpi: s.dpi,
             moved: false,
+            movable: !s.placed,
         });
         unsafe { SetCapture(hwnd) };
     }
@@ -1403,6 +1462,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 with_app(|a| a.on_sample());
                 return 0;
             }
+            WM_PROTOCOL => {
+                with_app(|a| {
+                    for i in 0..a.strips.len() {
+                        if a.place(i) {
+                            a.paint(i);
+                        }
+                    }
+                });
+                return 0;
+            }
             // Menu commands can also be posted to the host window (handy for scripts).
             WM_COMMAND => {
                 if with_app(|a| a.command((wp & 0xFFFF) as u32)) == Some(false) {
@@ -1435,6 +1504,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     a.text.clear();
                     a.widths.clear();
                     a.locator.poke();
+                    a.protocol.poke();
                     a.reconcile();
                     a.paint_all();
                 });
@@ -1448,7 +1518,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 // App windows came or went, and app buttons with them.
                 if shell != 0 && msg == shell {
                     if matches!(wp as u32, HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED | HSHELL_MONITORCHANGED) {
-                        with_app(|a| a.locator.poke());
+                        with_app(|a| {
+                            a.locator.poke();
+                            a.protocol.poke();
+                        });
                     }
                     return 0;
                 }
@@ -1542,6 +1615,7 @@ pub fn run(startup: bool) {
             strips: Vec::new(),
             monitors: monitors::list(),
             locator: Locator::default(),
+            protocol: Protocol::start(host as isize, WM_PROTOCOL),
             text: Text::new(),
             widths: HashMap::new(),
             reconciled: Instant::now(),

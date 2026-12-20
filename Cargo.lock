@@ -7,6 +7,7 @@ name = "barograph"
 version = "0.3.2"
 dependencies = [
  "embed-manifest",
+ "taskbar-widgets",
  "windows",
  "windows-sys",
 ]
@@ -44,6 +45,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "taskbar-widgets"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5d88c43d4116f07360c9aa42af90f3dc6c5b7e4378bbf8f4f47e9fc3fd782ea"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
