@@ -25,4 +25,4 @@ runs:
         cargo build --locked --release
         mkdir -p dist
         cp target/release/barograph.exe dist/Barograph.exe
-        cd dist && sha256sum Barograph.exe | tee Barograph.exe.sha256
+        cd dist && sha256sum -b Barograph.exe | tee SHA256SUMS.txt
