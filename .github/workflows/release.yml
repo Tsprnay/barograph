@@ -47,7 +47,7 @@ jobs:
             echo "::warning::No VT_API_KEY secret, the release has no VirusTotal link"
             exit 0
           fi
-          sha=$(cut -d' ' -f1 dist/Barograph.exe.sha256)
+          sha=$(sed -n 's/ \*Barograph\.exe$//p' dist/SHA256SUMS.txt)
           if curl -sSf --retry 3 -H "x-apikey: $VT_API_KEY" -F "file=@dist/Barograph.exe" \
               https://www.virustotal.com/api/v3/files > /dev/null; then
             echo "link=https://www.virustotal.com/gui/file/$sha" >> "$GITHUB_OUTPUT"
