@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Tsprnay/taskbar-widgets-protocol/main/schema/taskbar-widget.schema.json",
+  "protocol": 1,
+  "id": "tsprnay.barograph",
+  "name": { "en": "Barograph" },
+  "summary": { "en": "CPU, memory, disk, network and GPU graphs right on the taskbar" },
+  "author": "Tsprnay",
+  "repo": "https://github.com/Tsprnay/barograph",
+  "license": "GPL-3.0-or-later",
+  "platforms": ["win11-x64"],
+  "install": {
+    "winget": "Tsprnay.Barograph",
+    "release": {
+      "asset": "Barograph.exe",
+      "checksums": "SHA256SUMS.txt"
+    }
+  },
+  "layout": {
+    "minWidth": 48,
+    "prefWidth": 160
+  }
+}

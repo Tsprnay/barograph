@@ -10,6 +10,7 @@ mod metrics;
 mod monitors;
 mod package;
 mod placement;
+mod protocol;
 mod render;
 mod settings;
 mod updater;
