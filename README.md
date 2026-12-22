@@ -1,6 +1,7 @@
 # Barograph
 
 [![Taskbar Widgets v1](https://img.shields.io/badge/taskbar_widgets-v1-2b6cb0)](https://github.com/Tsprnay/taskbar-widgets-protocol)
+[![Downloads](https://img.shields.io/github/downloads/Tsprnay/barograph/Barograph.exe?label=downloads&color=2b6cb0)](https://github.com/Tsprnay/barograph/releases)
 
 CPU, memory, disk, network and GPU graphs right on the Windows taskbar.
 
