@@ -1504,7 +1504,6 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     a.text.clear();
                     a.widths.clear();
                     a.locator.poke();
-                    a.protocol.poke();
                     a.reconcile();
                     a.paint_all();
                 });
@@ -1518,10 +1517,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 // App windows came or went, and app buttons with them.
                 if shell != 0 && msg == shell {
                     if matches!(wp as u32, HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED | HSHELL_MONITORCHANGED) {
-                        with_app(|a| {
-                            a.locator.poke();
-                            a.protocol.poke();
-                        });
+                        with_app(|a| a.locator.poke());
                     }
                     return 0;
                 }

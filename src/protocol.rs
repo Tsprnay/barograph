@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use taskbar_widgets::{Measure, Place, Taskbar, Widget};
+use taskbar_widgets::{Measurer, Place, Taskbar, Widget};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -18,9 +18,6 @@ const ID: &str = "tsprnay.barograph";
 
 /// Longest wait without a change: the tray moves without telling anyone (SPEC.md section 5).
 const TICK: Duration = Duration::from_secs(1);
-/// How often the leader measures the free space, and how often the tray is looked for
-/// where only a measure finds it (SPEC.md sections 5 and 7).
-const MEASURE: Duration = Duration::from_secs(5);
 
 /// Where the protocol puts the strip on one taskbar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -40,7 +37,6 @@ struct State {
     wants: HashMap<String, (u32, u32)>,
     /// By taskbar window.
     spots: HashMap<isize, Spot>,
-    poked: bool,
     stop: bool,
 }
 
@@ -68,11 +64,6 @@ impl Protocol {
         lock(&self.state).wants = wants;
     }
 
-    /// App windows came or went: the leader measures again.
-    pub fn poke(&self) {
-        lock(&self.state).poked = true;
-    }
-
     pub fn spot(&self, bar: isize) -> Spot {
         lock(&self.state).spots.get(&bar).copied().unwrap_or_default()
     }
@@ -93,14 +84,14 @@ fn run(state: &Mutex<State>, host: isize, msg: u32, done: SyncSender<()>) {
     // Unregistered, the strip keeps placing itself as it did before the protocol.
     let Ok(widget) = Widget::register(ID) else { return };
     let mut given: HashMap<String, (u32, u32)> = HashMap::new();
-    let mut measured: HashMap<isize, (Instant, Measure)> = HashMap::new();
+    let mut measurers: HashMap<isize, Measurer> = HashMap::new();
     loop {
-        let (wants, poked) = {
-            let mut s = lock(state);
+        let wants = {
+            let s = lock(state);
             if s.stop {
                 break;
             }
-            (s.wants.clone(), std::mem::take(&mut s.poked))
+            s.wants.clone()
         };
         // Both write only what changed, so other widgets are not woken for nothing.
         for (monitor, (want, min)) in &wants {
@@ -113,7 +104,7 @@ fn run(state: &Mutex<State>, host: isize, msg: u32, done: SyncSender<()>) {
 
         let snapshot = widget.snapshot();
         let bars = Taskbar::all();
-        measured.retain(|b, _| bars.iter().any(|t| t.hwnd() as isize == *b));
+        measurers.retain(|b, _| bars.iter().any(|t| t.hwnd() as isize == *b));
         let mut spots = HashMap::new();
         for bar in bars.iter().filter(|b| given.contains_key(b.monitor())) {
             let key = bar.hwnd() as isize;
@@ -121,17 +112,13 @@ fn run(state: &Mutex<State>, host: isize, msg: u32, done: SyncSender<()>) {
             let leader = layout.is_leader(ID);
             let place = layout.place(ID);
             let mut tray = bar.tray_left();
-            if leader || (tray.is_none() && matches!(place, Place::At(_))) {
-                let due = poked || measured.get(&key).is_none_or(|(at, _)| at.elapsed() >= MEASURE);
-                if due && let Some(m) = bar.measure(&snapshot) {
-                    measured.insert(key, (Instant::now(), m));
+            if (leader || (tray.is_none() && matches!(place, Place::At(_))))
+                && let Some(m) = measurers.entry(key).or_default().update(bar, &snapshot)
+            {
+                if leader {
+                    let _ = widget.set_space(bar.monitor(), m.space, m.reserved);
                 }
-                if let Some((_, m)) = measured.get(&key) {
-                    if leader {
-                        let _ = widget.set_space(bar.monitor(), m.space, m.reserved);
-                    }
-                    tray = tray.or(Some(m.tray_left));
-                }
+                tray = tray.or(Some(m.tray_left));
             }
             let spot = match (place, tray) {
                 (Place::Hidden, _) => Spot::Hidden,
