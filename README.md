@@ -1,3 +1,5 @@
+<img src="docs/images/logo.png" width="96" alt="">
+
 # Barograph
 
 [![Taskbar Widgets v1](https://img.shields.io/badge/taskbar_widgets-v1-2b6cb0)](https://github.com/Tsprnay/taskbar-widgets-protocol)
