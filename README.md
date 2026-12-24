@@ -34,16 +34,17 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
   order you set, and gives up room when space runs short.
 - **Adapts by itself** to display scale, taskbar height and free space. When app buttons
   need room, the graphs get more compact.
-- **English and Russian**, following the Windows language or set by hand. More languages
-  are welcome: see [Translations](#translations).
+- **Six languages**: English, Dutch, French, German, Russian and Spanish, following the
+  Windows language or set by hand. More languages are welcome: see
+  [Translations](#translations).
 
 ## Install
 
 1. Download `Barograph.exe` from the
    [latest release](../../releases/latest) and put it in a folder where it can stay.
 2. Run it. The graphs appear next to the tray.
-3. From then on it starts with Windows. To change that, right-click the graphs and untick
-   **Start with Windows**.
+3. On the first run it asks whether to start with Windows. To change that later,
+   right-click the graphs and tick or untick **Start with Windows**.
 
 If you move the exe later, run it once from its new place.
 

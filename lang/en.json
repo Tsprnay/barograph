@@ -85,6 +85,7 @@
         "check_for_updates": "Check for updates",
         "exit": "Exit",
 
+        "ask_autostart": "Start Barograph with Windows?\n\nYou can change this later: right-click the graphs.",
         "latest_version": "You have the latest version: {}",
         "no_connection": "Could not reach GitHub. Try again later.",
         "new_version": "New version: {}\n\nInstall it? Barograph will restart.",

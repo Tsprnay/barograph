@@ -4,6 +4,7 @@ use crate::lang::{t, tr};
 use crate::util::wide;
 use std::collections::HashMap;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
 
 const KEY: &str = r"Software\Barograph";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -368,16 +369,27 @@ fn my_path() -> String {
     crate::package::lasting_path(&crate::util::exe_path())
 }
 
-/// Runs at every start. The first one turns on starting with Windows; after that it is up
-/// to the user, and an entry that no longer works is only repaired.
+/// Runs at every start. The first one asks whether to start with Windows; later ones only
+/// repair an entry that no longer works.
 pub fn prepare_autostart() {
     let first_run = get("Metrics").is_none();
     if first_run {
         Settings::load().save();
     }
-    if first_run || autostart_entry().is_some_and(|e| needs_repair(&e, &my_path(), |p| std::path::Path::new(p).exists())) {
-        set_autostart(true);
+    match autostart_entry() {
+        Some(e) if needs_repair(&e, &my_path(), |p| std::path::Path::new(p).exists()) => set_autostart(true),
+        None if first_run => ask_autostart(),
+        _ => {}
     }
+}
+
+/// On its own thread, so the graphs are already there behind the question.
+fn ask_autostart() {
+    std::thread::spawn(|| {
+        if crate::updater::message(tr(t::ASK_AUTOSTART), MB_ICONQUESTION | MB_YESNO) == IDYES {
+            set_autostart(true);
+        }
+    });
 }
 
 /// True if the entry starts an exe that was moved away, or starts `me` without the
