@@ -1,6 +1,6 @@
 [package]
 name = "barograph"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "CPU, memory, disk, network and GPU graphs on the Windows taskbar"
 authors = ["Tsprnay"]
@@ -43,6 +43,7 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 embed-manifest = "1.5"
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = 3
