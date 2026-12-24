@@ -208,7 +208,7 @@ pub fn check_now(host: isize, quit: u32) {
     });
 }
 
-fn message(text: &str, kind: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+pub fn message(text: &str, kind: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let flags = kind | MB_SETFOREGROUND | MB_TOPMOST;
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Barograph").as_ptr(), flags) }
 }
