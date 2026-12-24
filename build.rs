@@ -16,12 +16,37 @@ fn main() {
     }
     // The release workflows set the version; only their builds update themselves.
     let given = std::env::var("APP_VERSION").ok();
+    let version = given.clone().unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        icon_and_version(&version);
+    }
     println!("cargo:rustc-env=APP_OFFICIAL={}", if given.is_some() { "yes" } else { "no" });
-    println!("cargo:rustc-env=APP_VERSION={}", given.unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap()));
+    println!("cargo:rustc-env=APP_VERSION={version}");
     println!("cargo:rerun-if-env-changed=APP_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=lang");
+    println!("cargo:rerun-if-changed=res/barograph.ico");
     languages();
+}
+
+/// What Explorer and Task Manager show for the exe.
+fn icon_and_version(version: &str) {
+    // 0.4.3-dev.12 is 0.4.3.12 in the numeric fields.
+    let mut parts = version.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u16>().ok());
+    let numeric = (0..4).fold(0u64, |v, _| v << 16 | u64::from(parts.next().unwrap_or(0)));
+    winresource::WindowsResource::new()
+        .set_icon("res/barograph.ico")
+        .set("ProductName", "Barograph")
+        .set("FileDescription", "Barograph")
+        .set("CompanyName", "Tsprnay")
+        .set("LegalCopyright", "Copyright (c) 2026 Tsprnay, GPL-3.0-or-later")
+        .set("OriginalFilename", "Barograph.exe")
+        .set("FileVersion", version)
+        .set("ProductVersion", version)
+        .set_version_info(winresource::VersionInfo::FILEVERSION, numeric)
+        .set_version_info(winresource::VersionInfo::PRODUCTVERSION, numeric)
+        .compile()
+        .expect("unable to embed the icon");
 }
 
 /// lang/*.json into tables in the exe. en.json defines the keys and fills missing ones.

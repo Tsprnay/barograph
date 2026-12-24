@@ -43,6 +43,7 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 embed-manifest = "1.5"
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = 3
