@@ -37,6 +37,12 @@ pub fn num3(v: f64) -> String {
     }
 }
 
+/// "312 MB", "1.4 GB"
+pub fn memory(bytes: u64) -> String {
+    let mb = bytes as f64 / (1u64 << 20) as f64;
+    if mb >= 999.5 { gb(bytes) } else { format!("{mb:.0} {}", tr(t::MB)) }
+}
+
 pub fn gb(bytes: u64) -> String {
     format!("{:.1} {}", bytes as f64 / (1u64 << 30) as f64, tr(t::GB))
 }

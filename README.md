@@ -15,8 +15,8 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
 
 ## Features
 
-- **Pick your graphs**: CPU, memory, disk, network (both directions or one) and GPU,
-  in any combination.
+- **Pick your graphs**: CPU, memory, disk, network and GPU, in any combination. Each disk
+  can have a graph of its own, and receive and send can share one graph or have two.
 - **Four styles**, in color or monochrome:
 
   ![Styles](docs/images/styles.png)
@@ -25,7 +25,8 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
 
   ![Views](docs/images/views.png)
 
-- **Details on hover**: a larger graph with exact numbers.
+- **Details on hover**: a larger graph with exact numbers, and for CPU, memory and GPU the
+  five apps that use the most.
 
   ![Hover card](docs/images/card.png)
 

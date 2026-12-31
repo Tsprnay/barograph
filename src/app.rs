@@ -9,9 +9,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::apps;
+use crate::drives;
 use crate::explorer::{Clock, Locator};
 use crate::lang::{self, fill, t, tr};
-use crate::metrics::{Data, Sample, Sampler};
+use crate::metrics::{Data, Drive, Sample, Sampler};
 use crate::monitors::{self, Monitor};
 use crate::placement::{self, Fit, Settle, Slot, Span};
 use crate::protocol::{Protocol, Spot};
@@ -47,6 +49,8 @@ const HOST_CLASS: &str = "Barograph.Host";
 
 // Menu command ids.
 const CMD_METRIC: u32 = 100;
+const CMD_DRIVE: u32 = 110;
+const CMD_NETWORK: u32 = 150;
 const CMD_DISPLAY: u32 = 200;
 const CMD_SIZE: u32 = 210;
 const CMD_INTERVAL: u32 = 220;
@@ -68,6 +72,22 @@ const CMD_LANGUAGE: u32 = 1000;
 
 const INTERVALS: [u32; 3] = [500, 1000, 2000];
 const HISTORIES: [u32; 3] = [30, 60, 120];
+
+/// The choices for the network, in the order of the menu.
+fn network_choices() -> [(u32, usize); 5] {
+    let (receive, send) = (Metric::Download.bit(), Metric::Upload.bit());
+    [
+        (0, t::NETWORK_OFF),
+        (Metric::Network.bit(), t::ONE_GRAPH),
+        (receive | send, t::TWO_GRAPHS),
+        (receive, t::RECEIVE_ONLY),
+        (send, t::SEND_ONLY),
+    ]
+}
+
+fn network_bits() -> u32 {
+    Metric::Network.bit() | Metric::Download.bit() | Metric::Upload.bit()
+}
 
 /// Network graphs never scale below this, so idle chatter stays a flat line.
 const NET_FLOOR: f64 = 50_000.0;
@@ -199,10 +219,10 @@ struct View {
 impl View {
     fn take(d: &Data, n: usize) -> View {
         let skip = d.samples.len().saturating_sub(n);
-        View { s: d.samples.iter().skip(skip).copied().collect(), total_rx: d.total_rx, total_tx: d.total_tx, ticks: d.ticks }
+        View { s: d.samples.iter().skip(skip).cloned().collect(), total_rx: d.total_rx, total_tx: d.total_tx, ticks: d.ticks }
     }
     fn last(&self) -> Sample {
-        self.s.last().copied().unwrap_or_default()
+        self.s.last().cloned().unwrap_or_default()
     }
 }
 
@@ -217,7 +237,7 @@ struct TileData {
 fn tile_data(m: Metric, v: &View, bits: bool) -> TileData {
     let pct = |x: f32| format!("{:.0}%", (x * 100.0).round());
     let last = v.last();
-    let one = |f: fn(&Sample) -> f32, val: String| TileData {
+    let one = |f: &dyn Fn(&Sample) -> f32, val: String| TileData {
         series: vec![(v.s.iter().map(f).collect(), Line::Solid)],
         values: vec![val],
         scale: None,
@@ -232,10 +252,14 @@ fn tile_data(m: Metric, v: &View, bits: bool) -> TileData {
         }
     };
     match m {
-        Metric::Cpu => one(|s| s.cpu, pct(last.cpu)),
-        Metric::Memory => one(|s| s.mem, pct(last.mem)),
-        Metric::Disk => one(|s| s.disk, pct(last.disk)),
-        Metric::Gpu => one(|s| s.gpu.unwrap_or(0.0), last.gpu.map(pct).unwrap_or_else(|| "—".into())),
+        Metric::Cpu => one(&|s| s.cpu, pct(last.cpu)),
+        Metric::Memory => one(&|s| s.mem, pct(last.mem)),
+        Metric::Disk => one(&|s| s.disk.active, pct(last.disk.active)),
+        Metric::Drive(l) => one(
+            &|s| s.drive(l).map_or(0.0, |d| d.active),
+            last.drive(l).map_or_else(|| "—".into(), |d| pct(d.active)),
+        ),
+        Metric::Gpu => one(&|s| s.gpu.unwrap_or(0.0), last.gpu.map(pct).unwrap_or_else(|| "—".into())),
         Metric::Network => rates(
             &[(|s| s.rx, Line::Solid), (|s| s.tx, Line::Dashed)],
             vec![format!("↓ {}", util::rate(last.rx, bits)), format!("↑ {}", util::rate(last.tx, bits))],
@@ -245,14 +269,19 @@ fn tile_data(m: Metric, v: &View, bits: bool) -> TileData {
     }
 }
 
+/// Windows tells only administrators which app uses the network or the disk.
+fn lists_apps(m: Metric) -> bool {
+    matches!(m, Metric::Cpu | Metric::Memory | Metric::Gpu)
+}
+
 fn metric_color(m: Metric, light: bool) -> Rgb {
     match (m, light) {
         (Metric::Cpu, true) => Rgb(17, 125, 187),
         (Metric::Cpu, false) => Rgb(64, 172, 240),
         (Metric::Memory, true) => Rgb(139, 18, 174),
         (Metric::Memory, false) => Rgb(196, 120, 240),
-        (Metric::Disk, true) => Rgb(77, 166, 12),
-        (Metric::Disk, false) => Rgb(124, 206, 72),
+        (Metric::Disk | Metric::Drive(_), true) => Rgb(77, 166, 12),
+        (Metric::Disk | Metric::Drive(_), false) => Rgb(124, 206, 72),
         (Metric::Network | Metric::Download | Metric::Upload, true) => Rgb(167, 79, 1),
         (Metric::Network | Metric::Download | Metric::Upload, false) => Rgb(240, 146, 56),
         (Metric::Gpu, true) => Rgb(0, 134, 146),
@@ -538,7 +567,7 @@ impl App {
                 .max()
                 .unwrap_or(0)
         };
-        let cap = self.text.measure(m.caption(), f_caption(dpi)).0;
+        let cap = self.text.measure(&m.caption(), f_caption(dpi)).0;
         let val = match m {
             Metric::Network => return widest_rate(&mut self.text, "↓ ", f_net(dpi)),
             Metric::Download | Metric::Upload => widest_rate(&mut self.text, "", f_value(dpi)),
@@ -878,7 +907,7 @@ impl App {
                         lines.push((v.clone(), f_net(dpi), 1.0));
                     }
                 } else {
-                    lines.push((t.metric.caption().to_string(), f_caption(dpi), 0.72));
+                    lines.push((t.metric.caption(), f_caption(dpi), 0.72));
                     lines.push((data.values[0].clone(), f_value(dpi), 1.0));
                 }
                 let masks: Vec<_> = lines.iter().map(|(s, k, a)| (self.text.mask(s, *k), *a)).collect();
@@ -932,11 +961,15 @@ impl App {
                 (tr(t::AVAILABLE), util::gb(last.mem_total.saturating_sub(last.mem_used))),
                 (tr(t::TOTAL), util::gb(last.mem_total)),
             ],
-            Metric::Disk => vec![
-                (tr(t::ACTIVE_TIME), pct(last.disk)),
-                (tr(t::READ), util::rate(last.disk_read, false)),
-                (tr(t::WRITE), util::rate(last.disk_write, false)),
-            ],
+            Metric::Disk | Metric::Drive(_) => {
+                let d = if let Metric::Drive(l) = m { last.drive(l) } else { Some(last.disk) };
+                let value = |f: &dyn Fn(Drive) -> String| d.map_or_else(|| "—".into(), f);
+                vec![
+                    (tr(t::ACTIVE_TIME), value(&|d| pct(d.active))),
+                    (tr(t::READ), value(&|d| util::rate(d.read, false))),
+                    (tr(t::WRITE), value(&|d| util::rate(d.write, false))),
+                ]
+            }
             Metric::Network | Metric::Download | Metric::Upload => vec![
                 (tr(t::RECEIVE), util::rate(last.rx, bits)),
                 (tr(t::SEND), util::rate(last.tx, bits)),
@@ -958,10 +991,14 @@ impl App {
             Some(s) => format!("{period} · {}", fill(t::CARD_SCALE, &[&util::rate(s, bits)])),
             None => format!("{period} · 0–100%"),
         };
-        let title = match m {
-            Metric::Network => tr(t::NETWORK),
-            other => other.title(),
-        };
+        let title = m.title();
+        // None: no list for this metric. Empty: not there yet.
+        let apps: Option<Vec<(String, String)>> = (lists_apps(m) && !(m == Metric::Gpu && last.gpu.is_none())).then(|| {
+            let d = self.sampler.data.lock().unwrap_or_else(|e| e.into_inner());
+            let top = d.top.as_ref().filter(|t| t.metric == m).map(|t| t.apps.clone()).unwrap_or_default();
+            let value = |v: f64| if m == Metric::Memory { util::memory(v as u64) } else { format!("{:.1}%", v * 100.0) };
+            top.into_iter().map(|(name, v)| (name, value(v))).collect()
+        });
 
         let k_title = FontKey { px: p(14), bold: false };
         let k_row = FontKey { px: p(12), bold: false };
@@ -969,11 +1006,14 @@ impl App {
         let pad = p(12);
         let w = p(280);
         let gh = p(84);
-        let title_m = self.text.mask(title, k_title);
+        let title_m = self.text.mask(&title, k_title);
         let head_m = self.text.mask(&headline, k_title);
         let scale_m = self.text.mask(&scale_text, k_small);
         let row_h = self.text.measure("Ag", k_row).1;
         let h = pad + title_m.h + p(8) + gh + p(4) + scale_m.h + p(6) + rows.len() as i32 * (row_h + p(2)) + pad - p(2);
+        // Always the full list's height, so the card does not jump.
+        let rule_h = p(9);
+        let h = h + if apps.is_some() { rule_h + apps::TOP as i32 * (row_h + p(2)) } else { 0 };
 
         let mut c = Canvas::new(w, h);
         c.round_rect(0, 0, w, h, p(8) as f32, bg(light), 0.97);
@@ -1001,6 +1041,18 @@ impl App {
                 c.draw_mask(w - pad - vm.w, y, &vm, fgc, 1.0);
             }
             y += row_h + p(2);
+        }
+        if let Some(apps) = &apps {
+            c.fill(pad, y + rule_h / 2 - p(1), w - 2 * pad, 1, fgc, 0.12);
+            y += rule_h;
+            for (name, value) in apps {
+                let vm = self.text.mask(value, k_row);
+                let name = self.shorten(name, k_row, w - 2 * pad - vm.w - p(12));
+                let nm = self.text.mask(&name, k_row);
+                c.draw_mask(pad, y, &nm, fgc, 0.7);
+                c.draw_mask(w - pad - vm.w, y, &vm, fgc, 1.0);
+                y += row_h + p(2);
+            }
         }
 
         // Next to the tile, on the screen side of the taskbar.
@@ -1033,7 +1085,23 @@ impl App {
         }
     }
 
+    /// `text` cut off with an ellipsis if it is wider than `room`.
+    fn shorten(&mut self, text: &str, k: FontKey, room: i32) -> String {
+        if self.text.measure(text, k).0 <= room {
+            return text.to_string();
+        }
+        let mut s = text.to_string();
+        while s.pop().is_some() && self.text.measure(&format!("{s}…"), k).0 > room {}
+        s + "…"
+    }
+
+    /// Has the apps listed that belong on the card of the hovered tile.
+    fn list_apps(&self) {
+        self.sampler.top(self.hovered_tile().map(|(_, t)| t.metric).filter(|m| lists_apps(*m)));
+    }
+
     fn hide_card(&mut self) {
+        self.list_apps();
         unsafe { KillTimer(self.host, TIMER_CARD) };
         if self.card_visible {
             unsafe { ShowWindow(self.card, SW_HIDE) };
@@ -1077,6 +1145,7 @@ impl App {
         let now = tile.map(|t| (hwnd, t));
         if prev != now {
             self.hover = tile.map(|t| Hover { strip: hwnd, tile: t });
+            self.list_apps();
             if self.card_visible && tile.is_some() {
                 self.paint_card();
             } else if tile.is_some() {
@@ -1181,16 +1250,42 @@ impl App {
 
             let graphs = CreatePopupMenu();
             let only_one = st.enabled().len() == 1;
-            for (i, m) in Metric::ALL.iter().enumerate() {
-                if *m == Metric::Download {
-                    sep(graphs);
-                }
-                if *m == Metric::Gpu {
-                    sep(graphs);
-                }
+            let metric = |to: HMENU, m: Metric, text: &str| {
                 let on = st.metrics & m.bit() != 0;
-                add(graphs, CMD_METRIC + i as u32, m.title(), on, false, !(on && only_one));
+                let i = Metric::ALL.iter().position(|a| *a == m).unwrap_or(0);
+                add(to, CMD_METRIC + i as u32, text, on, false, !(on && only_one));
+            };
+            // Checked when something inside is on.
+            let group = |child: HMENU, text: String, on: bool| {
+                AppendMenuW(graphs, MF_POPUP | if on { MF_CHECKED } else { 0 }, child as usize, wide(&text).as_ptr());
+            };
+            metric(graphs, Metric::Cpu, &Metric::Cpu.title());
+            metric(graphs, Metric::Memory, &Metric::Memory.title());
+
+            let disks = CreatePopupMenu();
+            metric(disks, Metric::Disk, tr(t::ALL_DISKS));
+            sep(disks);
+            let mut present = drives::list();
+            // Unplugged ones can still be switched off.
+            let known = present.iter().fold(0, |all, d| all | d);
+            present.extend(drives::letters(st.drives & !known).map(|l| 1 << l));
+            for disk in present {
+                let on = drives::letters(disk & st.drives).next();
+                let Some(letter) = on.or(drives::letters(disk).next()) else { continue };
+                let names: Vec<String> = drives::letters(disk).map(drives::name).collect();
+                add(disks, CMD_DRIVE + letter as u32, &names.join(" "), on.is_some(), false, !(on.is_some() && only_one));
             }
+            group(disks, Metric::Disk.title(), st.counters() & (Metric::Disk.bit() | Metric::Drive(0).bit()) != 0);
+
+            let network = CreatePopupMenu();
+            let now = st.metrics & network_bits();
+            let others = st.enabled().iter().any(|m| m.bit() & network_bits() == 0);
+            for (i, (bits, text)) in network_choices().into_iter().enumerate() {
+                add(network, CMD_NETWORK + i as u32, tr(text), now == bits, true, bits != 0 || others);
+            }
+            group(network, Metric::Network.title(), now != 0);
+
+            metric(graphs, Metric::Gpu, &Metric::Gpu.title());
             sub(menu, graphs, tr(t::GRAPHS));
 
             let disp = CreatePopupMenu();
@@ -1294,6 +1389,7 @@ impl App {
     /// Applies a menu command. Returns false to quit.
     fn command(&mut self, id: u32) -> bool {
         let st = &mut self.settings;
+        let graphs = (st.metrics, st.drives);
         match id {
             CMD_EXIT => return false,
             CMD_TASKMGR => open_task_manager(),
@@ -1323,10 +1419,11 @@ impl App {
                 m.hidden = !m.hidden;
             }
             _ if (CMD_METRIC..CMD_METRIC + Metric::ALL.len() as u32).contains(&id) => {
-                let bit = Metric::ALL[(id - CMD_METRIC) as usize].bit();
-                if st.metrics & bit == 0 || st.metrics != bit {
-                    st.metrics ^= bit;
-                }
+                st.metrics ^= Metric::ALL[(id - CMD_METRIC) as usize].bit();
+            }
+            _ if (CMD_DRIVE..CMD_DRIVE + 26).contains(&id) => st.drives ^= 1 << (id - CMD_DRIVE),
+            _ if (CMD_NETWORK..CMD_NETWORK + network_choices().len() as u32).contains(&id) => {
+                st.metrics = st.metrics & !network_bits() | network_choices()[(id - CMD_NETWORK) as usize].0;
             }
             _ if (CMD_DISPLAY..CMD_DISPLAY + 4).contains(&id) => st.display = Display::from_u32(id - CMD_DISPLAY),
             _ if (CMD_SIZE..CMD_SIZE + 3).contains(&id) => st.graph_size = id - CMD_SIZE,
@@ -1344,8 +1441,11 @@ impl App {
             _ if (CMD_HISTORY..CMD_HISTORY + 3).contains(&id) => st.history = HISTORIES[(id - CMD_HISTORY) as usize],
             _ => return true,
         }
+        if st.enabled().is_empty() {
+            (st.metrics, st.drives) = graphs; // the last graph stays
+        }
         self.settings.save();
-        self.sampler.set(self.settings.interval_ms, self.settings.metrics);
+        self.sampler.set(self.settings.interval_ms, self.settings.counters());
         self.widths.clear(); // the language may have changed
         self.hover = None;
         for s in &mut self.strips {
@@ -1601,7 +1701,7 @@ pub fn run(startup: bool) {
         );
         let settings = Settings::load();
         lang::set(&settings.language);
-        let sampler = Sampler::start(host as isize, WM_SAMPLE, settings.interval_ms, settings.metrics);
+        let sampler = Sampler::start(host as isize, WM_SAMPLE, settings.interval_ms, settings.counters());
         let app = App {
             host,
             card,
