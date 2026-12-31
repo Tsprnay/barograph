@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::apps::Apps;
 use crate::settings::Metric;
 use crate::util::wide;
 use windows_sys::Win32::Foundation::FILETIME;
@@ -26,7 +27,18 @@ pub const CAPACITY: usize = 300;
 /// PDH_FMT_NOCAP100: keep values above 100 (absent from windows-sys).
 const PDH_FMT_NOCAP100_FLAG: u32 = 0x8000;
 
+/// One physical disk.
 #[derive(Clone, Copy, Default, Debug)]
+pub struct Drive {
+    /// Its drive letters, bit 0 being A.
+    pub letters: u32,
+    /// Active time, 0..1
+    pub active: f32,
+    pub read: f64,
+    pub write: f64,
+}
+
+#[derive(Clone, Default, Debug)]
 pub struct Sample {
     /// 0..1
     pub cpu: f32,
@@ -34,15 +46,27 @@ pub struct Sample {
     pub mem: f32,
     pub mem_used: u64,
     pub mem_total: u64,
-    /// Active time, 0..1
-    pub disk: f32,
-    pub disk_read: f64,
-    pub disk_write: f64,
+    /// All disks together.
+    pub disk: Drive,
+    pub drives: Arc<[Drive]>,
     /// Bytes per second.
     pub rx: f64,
     pub tx: f64,
     /// 0..1, None when no GPU counters are available.
     pub gpu: Option<f32>,
+}
+
+impl Sample {
+    /// None when no disk has this letter now.
+    pub fn drive(&self, letter: u8) -> Option<Drive> {
+        self.drives.iter().find(|d| d.letters & 1 << letter != 0).copied()
+    }
+}
+
+/// Names and values of the apps that use most of `metric`.
+pub struct Top {
+    pub metric: Metric,
+    pub apps: Vec<(String, f64)>,
 }
 
 #[derive(Default)]
@@ -52,6 +76,8 @@ pub struct Data {
     pub total_tx: u64,
     /// Bumped on every sample so the grid can scroll like Task Manager's.
     pub ticks: u64,
+    /// While asked for, see `Sampler::top`.
+    pub top: Option<Top>,
 }
 
 /// What the worker should do; changed from the UI thread.
@@ -60,6 +86,8 @@ struct Orders {
     interval_ms: u32,
     /// Bits of the metrics shown, see `Metric::bit`.
     metrics: u32,
+    /// Whose biggest users to list.
+    top: Option<Metric>,
     stop: bool,
 }
 
@@ -73,7 +101,7 @@ impl Sampler {
     /// Starts sampling; posts `msg` to `notify` after each sample.
     pub fn start(notify: isize, msg: u32, interval_ms: u32, metrics: u32) -> Sampler {
         let data = Arc::new(Mutex::new(Data::default()));
-        let orders = Arc::new((Mutex::new(Orders { interval_ms, metrics, stop: false }), Condvar::new()));
+        let orders = Arc::new((Mutex::new(Orders { interval_ms, metrics, top: None, stop: false }), Condvar::new()));
         let (d, o) = (data.clone(), orders.clone());
         let thread = std::thread::Builder::new()
             .name("sampler".into())
@@ -87,6 +115,11 @@ impl Sampler {
             o.interval_ms = interval_ms;
             o.metrics = metrics;
         });
+    }
+
+    /// Lists the apps that use most of `metric` from now on, or stops doing so.
+    pub fn top(&self, metric: Option<Metric>) {
+        self.order(|o| o.top = metric);
     }
 
     fn order(&self, f: impl FnOnce(&mut Orders)) {
@@ -104,19 +137,23 @@ impl Drop for Sampler {
     }
 }
 
-/// Sleeps until one interval after `last`; None when it is time to stop.
-fn wait(orders: &(Mutex<Orders>, Condvar), last: &mut Instant) -> Option<Orders> {
+/// Sleeps until one interval after `last`, or until another list than `top` is wanted:
+/// then the flag is false. None when it is time to stop.
+fn wait(orders: &(Mutex<Orders>, Condvar), last: &mut Instant, top: Option<Metric>) -> Option<(Orders, bool)> {
     let mut o = orders.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if o.stop {
             return None;
+        }
+        if o.top != top {
+            return Some((*o, false));
         }
         let interval = Duration::from_millis(o.interval_ms.max(250) as u64);
         let (due, now) = (*last + interval, Instant::now());
         if now >= due {
             // After sleep or hibernation: carry on from now, don't burst.
             *last = if now - due > interval { now } else { due };
-            return Some(*o);
+            return Some((*o, true));
         }
         o = orders.1.wait_timeout(o, due - now).unwrap_or_else(|e| e.into_inner()).0;
     }
@@ -129,22 +166,49 @@ fn run(data: &Mutex<Data>, orders: &(Mutex<Orders>, Condvar), notify: isize, msg
     let mut gpu: Option<Gpu> = None;
     // Opened after a reading, because a counter needs a full interval for its first one.
     let open = |metrics: u32, disk: &mut Option<Disk>, gpu: &mut Option<Gpu>| {
-        keep(disk, metrics & Metric::Disk.bit() != 0, Disk::new);
+        let each = metrics & Metric::Drive(0).bit() != 0;
+        if disk.as_ref().is_some_and(|d| d.each != each) {
+            *disk = None;
+        }
+        keep(disk, each || metrics & Metric::Disk.bit() != 0, || Disk::new(each));
         keep(gpu, metrics & Metric::Gpu.bit() != 0, Gpu::new);
     };
     let first = orders.0.lock().unwrap_or_else(|e| e.into_inner()).metrics;
     open(first, &mut disk, &mut gpu);
     let mut last = Instant::now();
-    while let Some(o) = wait(orders, &mut last) {
+    let mut top = None;
+    let mut apps: Option<Apps> = None;
+    while let Some((o, due)) = wait(orders, &mut last, top) {
+        if !due {
+            top = o.top;
+            if top.is_none() {
+                apps = None;
+            } else if apps.is_none() {
+                apps = Some(Apps::new());
+            }
+            let list = list(top, apps.as_ref(), gpu.as_ref());
+            let ready = list.is_some();
+            if let Ok(mut d) = data.lock() {
+                d.top = list;
+            }
+            if ready {
+                unsafe { PostMessageW(notify as _, msg, 0, 0) };
+            }
+            continue;
+        }
         let mut s = Sample { cpu: cpu.read(), ..Default::default() };
         read_memory(&mut s);
         let (rx, tx, drx, dtx) = net.read();
         s.rx = rx;
         s.tx = tx;
-        if let Some(d) = &disk {
+        if let Some(d) = &mut disk {
             d.read(&mut s);
         }
         s.gpu = gpu.as_mut().and_then(Gpu::read);
+        if let Some(a) = &mut apps {
+            a.refresh();
+        }
+        let list = list(top, apps.as_ref(), gpu.as_ref());
         open(o.metrics, &mut disk, &mut gpu);
 
         if let Ok(mut d) = data.lock() {
@@ -155,12 +219,24 @@ fn run(data: &Mutex<Data>, orders: &(Mutex<Orders>, Condvar), notify: isize, msg
             d.total_rx += drx;
             d.total_tx += dtx;
             d.ticks += 1;
+            d.top = list;
         }
         unsafe { PostMessageW(notify as _, msg, 0, 0) };
     }
 }
 
-fn keep<T>(slot: &mut Option<T>, wanted: bool, new: fn() -> Option<T>) {
+fn list(top: Option<Metric>, apps: Option<&Apps>, gpu: Option<&Gpu>) -> Option<Top> {
+    let (metric, apps) = (top?, apps?);
+    let apps = match metric {
+        Metric::Cpu => apps.by_cpu()?,
+        Metric::Memory => apps.by_memory(),
+        Metric::Gpu => apps.by_gpu(&gpu?.loads),
+        _ => return None,
+    };
+    Some(Top { metric, apps })
+}
+
+fn keep<T>(slot: &mut Option<T>, wanted: bool, new: impl FnOnce() -> Option<T>) {
     if !wanted {
         *slot = None;
     } else if slot.is_none() {
@@ -321,107 +397,163 @@ impl Drop for Query {
     }
 }
 
-struct Disk {
-    query: Query,
-    idle: Option<PDH_HCOUNTER>,
-    read: Option<PDH_HCOUNTER>,
-    write: Option<PDH_HCOUNTER>,
-}
-
-impl Disk {
-    fn new() -> Option<Disk> {
-        let query = Query::new()?;
-        let idle = query.add(r"\PhysicalDisk(_Total)\% Idle Time");
-        let read = query.add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
-        let write = query.add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
-        query.collect();
-        Some(Disk { query, idle, read, write })
-    }
-
-    fn value(c: Option<PDH_HCOUNTER>) -> Option<f64> {
-        let c = c?;
-        let mut v = PDH_FMT_COUNTERVALUE::default();
-        let r = unsafe {
-            PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100_FLAG, std::ptr::null_mut(), &mut v)
-        };
-        (r == 0 && (v.CStatus == 0 || v.CStatus == 1)).then(|| unsafe { v.Anonymous.doubleValue })
-    }
-
-    fn read(&self, s: &mut Sample) {
-        if !self.query.collect() {
-            return;
-        }
-        if let Some(idle) = Self::value(self.idle) {
-            s.disk = (1.0 - idle / 100.0).clamp(0.0, 1.0) as f32;
-        }
-        s.disk_read = Self::value(self.read).unwrap_or(0.0).max(0.0);
-        s.disk_write = Self::value(self.write).unwrap_or(0.0).max(0.0);
-    }
-}
-
-struct Gpu {
-    query: Query,
+/// Values of a counter with one instance per disk or per process and engine.
+struct Instances {
     counter: PDH_HCOUNTER,
     /// Reused between readings; u64 keeps the items aligned.
     buf: Vec<u64>,
 }
 
-impl Gpu {
-    fn new() -> Option<Gpu> {
-        let query = Query::new()?;
-        let counter = query.add(r"\GPU Engine(*)\Utilization Percentage")?;
-        query.collect();
-        Some(Gpu { query, counter, buf: Vec::new() })
+impl Instances {
+    fn new(query: &Query, path: &str) -> Option<Instances> {
+        Some(Instances { counter: query.add(path)?, buf: Vec::new() })
     }
 
-    /// Task Manager's overall GPU figure: the busiest engine, where each engine's
-    /// load is the sum over the processes using it.
-    fn read(&mut self) -> Option<f32> {
-        if !self.query.collect() {
-            return None;
-        }
+    /// Calls `each` with the name and value of every valid instance; false on failure.
+    fn read(&mut self, format: u32, mut each: impl FnMut(*const u16, f64)) -> bool {
         let mut count = 0u32;
         // Usually the buffer of the last reading is big enough.
         let mut tries = 0;
         loop {
             let mut size = (self.buf.len() * 8) as u32;
             let items = if size == 0 { std::ptr::null_mut() } else { self.buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W };
-            let r = unsafe { PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, items) };
+            let r = unsafe { PdhGetFormattedCounterArrayW(self.counter, format, &mut size, &mut count, items) };
             if r == 0 {
                 break;
             }
             tries += 1;
             if r != PDH_MORE_DATA || tries > 3 {
-                return None;
+                return false;
             }
             // Some room to spare: engines come and go with processes.
             self.buf = vec![0; (size as usize).div_ceil(8) + 512];
         }
         if count == 0 {
-            return Some(0.0);
+            return true;
         }
         let items = unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize) };
-        let mut engines: Vec<(String, f64)> = Vec::new();
         for it in items {
-            let v = unsafe { it.FmtValue.Anonymous.doubleValue };
-            // Most engines are idle, and those cannot be the busiest.
-            if (it.FmtValue.CStatus != 0 && it.FmtValue.CStatus != 1) || v <= 0.0 {
-                continue;
+            if it.FmtValue.CStatus == 0 || it.FmtValue.CStatus == 1 {
+                each(it.szName, unsafe { it.FmtValue.Anonymous.doubleValue });
             }
-            let name = unsafe { from_wide_ptr(it.szName) };
-            // pid_1234_luid_0x0_0xD1B4_phys_0_eng_3_engtype_Copy -> luid_..._eng_3
-            let key = match (name.find("luid_"), name.find("_engtype")) {
-                (Some(a), Some(b)) if b > a => &name[a..b],
-                _ => &name,
-            };
-            match engines.iter_mut().find(|(k, _)| k == key) {
+        }
+        true
+    }
+}
+
+struct Disk {
+    query: Query,
+    /// Every disk on its own as well; reading only the total is a good deal cheaper.
+    each: bool,
+    idle: Option<Instances>,
+    read: Option<Instances>,
+    write: Option<Instances>,
+}
+
+impl Disk {
+    fn new(each: bool) -> Option<Disk> {
+        let query = Query::new()?;
+        let disks = if each { "*" } else { "_Total" };
+        let idle = Instances::new(&query, &format!(r"\PhysicalDisk({disks})\% Idle Time"));
+        let read = Instances::new(&query, &format!(r"\PhysicalDisk({disks})\Disk Read Bytes/sec"));
+        let write = Instances::new(&query, &format!(r"\PhysicalDisk({disks})\Disk Write Bytes/sec"));
+        query.collect();
+        Some(Disk { query, each, idle, read, write })
+    }
+
+    fn read(&mut self, s: &mut Sample) {
+        if !self.query.collect() {
+            return;
+        }
+        let mut drives: Vec<Drive> = Vec::new();
+        let counters: [(&mut Option<Instances>, fn(&mut Drive, f64)); 3] = [
+            (&mut self.idle, |d, v| d.active = (1.0 - v / 100.0).clamp(0.0, 1.0) as f32),
+            (&mut self.read, |d, v| d.read = v.max(0.0)),
+            (&mut self.write, |d, v| d.write = v.max(0.0)),
+        ];
+        for (counter, set) in counters {
+            let Some(c) = counter else { continue };
+            c.read(PDH_FMT_DOUBLE | PDH_FMT_NOCAP100_FLAG, |name, v| {
+                let name = unsafe { from_wide_ptr(name) };
+                if name == "_Total" {
+                    return set(&mut s.disk, v);
+                }
+                let letters = disk_letters(&name);
+                if letters == 0 {
+                    return;
+                }
+                let i = drives.iter().position(|d| d.letters == letters).unwrap_or_else(|| {
+                    drives.push(Drive { letters, ..Drive::default() });
+                    drives.len() - 1
+                });
+                set(&mut drives[i], v);
+            });
+        }
+        s.drives = drives.into();
+    }
+}
+
+/// "0 C: D:" -> the bits of C and D.
+fn disk_letters(instance: &str) -> u32 {
+    instance.split(' ').skip(1).fold(0, |mask, part| match part.as_bytes() {
+        [l @ b'A'..=b'Z', b':'] => mask | 1 << (l - b'A'),
+        _ => mask,
+    })
+}
+
+struct Gpu {
+    query: Query,
+    counter: Instances,
+    /// Process, engine and load in percent of those that did something.
+    loads: Vec<(u32, String, f64)>,
+}
+
+impl Gpu {
+    fn new() -> Option<Gpu> {
+        let query = Query::new()?;
+        let counter = Instances::new(&query, r"\GPU Engine(*)\Utilization Percentage")?;
+        query.collect();
+        Some(Gpu { query, counter, loads: Vec::new() })
+    }
+
+    /// Task Manager's overall GPU figure: the busiest engine, where each engine's
+    /// load is the sum over the processes using it.
+    fn read(&mut self) -> Option<f32> {
+        self.loads.clear();
+        if !self.query.collect() {
+            return None;
+        }
+        let loads = &mut self.loads;
+        let ok = self.counter.read(PDH_FMT_DOUBLE, |name, v| {
+            // Most engines are idle, and those cannot be the busiest.
+            if v > 0.0 {
+                let (pid, engine) = gpu_engine(&unsafe { from_wide_ptr(name) });
+                loads.push((pid, engine, v));
+            }
+        });
+        if !ok {
+            return None;
+        }
+        let mut engines: Vec<(&str, f64)> = Vec::new();
+        for (_, engine, v) in &self.loads {
+            match engines.iter_mut().find(|(k, _)| k == engine) {
                 Some(e) => e.1 += v,
-                None => engines.push((key.to_string(), v)),
+                None => engines.push((engine, *v)),
             }
         }
         let max = engines.iter().map(|e| e.1).fold(0.0, f64::max);
         Some((max / 100.0).clamp(0.0, 1.0) as f32)
     }
+}
+
+/// pid_1234_luid_0x0_0xD1B4_phys_0_eng_3_engtype_Copy -> 1234, luid_..._eng_3
+fn gpu_engine(instance: &str) -> (u32, String) {
+    let pid = instance.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|p| p.parse().ok()).unwrap_or(0);
+    let engine = match (instance.find("luid_"), instance.find("_engtype")) {
+        (Some(a), Some(b)) if b > a => &instance[a..b],
+        _ => instance,
+    };
+    (pid, engine.to_string())
 }
 
 unsafe fn from_wide_ptr(p: *const u16) -> String {
@@ -434,5 +566,18 @@ unsafe fn from_wide_ptr(p: *const u16) -> String {
             n += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_names() {
+        assert_eq!(disk_letters("2 C:"), 0b100);
+        assert_eq!(disk_letters("0 C: E:"), 0b10100);
+        assert_eq!(disk_letters("1"), 0);
+        assert_eq!(gpu_engine("pid_1234_luid_0x0_0xD1B4_phys_0_eng_3_engtype_Copy"), (1234, "luid_0x0_0xD1B4_phys_0_eng_3".into()));
     }
 }

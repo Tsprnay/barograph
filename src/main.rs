@@ -4,6 +4,8 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod apps;
+mod drives;
 mod explorer;
 mod lang;
 mod metrics;

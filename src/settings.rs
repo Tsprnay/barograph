@@ -1,5 +1,6 @@
 //! User settings, stored under HKCU\Software\Barograph.
 
+use crate::drives;
 use crate::lang::{t, tr};
 use crate::util::wide;
 use std::collections::HashMap;
@@ -20,9 +21,12 @@ pub enum Metric {
     Download,
     Upload,
     Gpu,
+    /// One physical disk, by a drive letter on it (0 is A).
+    Drive(u8),
 }
 
 impl Metric {
+    /// All but the drives, which depend on the computer.
     pub const ALL: [Metric; 7] = [
         Metric::Cpu,
         Metric::Memory,
@@ -33,26 +37,38 @@ impl Metric {
         Metric::Gpu,
     ];
 
+    /// The bit in `Settings::metrics`; for drives only in `counters`.
     pub fn bit(self) -> u32 {
-        1 << (self as u32)
-    }
-
-    /// Name in the menu and on the hover card.
-    pub fn title(self) -> &'static str {
         match self {
-            Metric::Cpu => tr(t::CPU_TITLE),
-            Metric::Memory => tr(t::MEMORY_TITLE),
-            Metric::Disk => tr(t::DISK_TITLE),
-            Metric::Network => tr(t::NETWORK_TITLE),
-            Metric::Download => tr(t::RECEIVE_TITLE),
-            Metric::Upload => tr(t::SEND_TITLE),
-            Metric::Gpu => tr(t::GPU_TITLE),
+            Metric::Cpu => 1,
+            Metric::Memory => 2,
+            Metric::Disk => 4,
+            Metric::Network => 8,
+            Metric::Download => 16,
+            Metric::Upload => 32,
+            Metric::Gpu => 64,
+            Metric::Drive(_) => 128,
         }
     }
 
+    /// Name in the menu and on the hover card.
+    pub fn title(self) -> String {
+        let text = match self {
+            Metric::Cpu => tr(t::CPU_TITLE),
+            Metric::Memory => tr(t::MEMORY_TITLE),
+            Metric::Disk => tr(t::DISK_TITLE),
+            Metric::Network => tr(t::NETWORK),
+            Metric::Download => tr(t::RECEIVE_TITLE),
+            Metric::Upload => tr(t::SEND_TITLE),
+            Metric::Gpu => tr(t::GPU_TITLE),
+            Metric::Drive(l) => return format!("{} {}", tr(t::DISK_TITLE), drives::name(l)),
+        };
+        text.to_string()
+    }
+
     /// Short caption drawn next to the graph.
-    pub fn caption(self) -> &'static str {
-        match self {
+    pub fn caption(self) -> String {
+        let text = match self {
             Metric::Cpu => tr(t::CPU),
             Metric::Memory => tr(t::RAM),
             Metric::Disk => tr(t::DISK),
@@ -60,7 +76,9 @@ impl Metric {
             Metric::Download => tr(t::RECEIVE),
             Metric::Upload => tr(t::SEND),
             Metric::Gpu => tr(t::GPU),
-        }
+            Metric::Drive(l) => return drives::name(l),
+        };
+        text.to_string()
     }
 }
 
@@ -114,6 +132,8 @@ pub struct MonitorSettings {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub metrics: u32,
+    /// Disks with a graph of their own, by drive letter (bit 0 is A).
+    pub drives: u32,
     pub display: Display,
     /// 0 narrow, 1 medium, 2 wide.
     pub graph_size: u32,
@@ -138,6 +158,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             metrics: Metric::Cpu.bit() | Metric::Memory.bit() | Metric::Network.bit(),
+            drives: 0,
             display: Display::GraphAndValue,
             graph_size: 1,
             interval_ms: 1000,
@@ -250,6 +271,7 @@ impl Settings {
         let b = |n: &str, def: bool| get(n).map(|v| v != 0).unwrap_or(def);
         let mut s = Settings {
             metrics: get("Metrics").unwrap_or(d.metrics),
+            drives: get("Drives").unwrap_or(d.drives) & ((1 << 26) - 1),
             display: get("Display").map(Display::from_u32).unwrap_or(d.display),
             graph_size: get("GraphSize").unwrap_or(d.graph_size).min(2),
             interval_ms: get("IntervalMs").unwrap_or(d.interval_ms).clamp(250, 10_000),
@@ -262,7 +284,7 @@ impl Settings {
             language: language(),
             updates: updates(),
         };
-        if s.metrics & ((1 << Metric::ALL.len()) - 1) == 0 {
+        if s.enabled().is_empty() {
             s.metrics = d.metrics;
         }
         s
@@ -270,6 +292,7 @@ impl Settings {
 
     pub fn save(&self) {
         set("Metrics", self.metrics);
+        set("Drives", self.drives);
         set("Display", self.display as u32);
         set("GraphSize", self.graph_size);
         set("IntervalMs", self.interval_ms);
@@ -311,11 +334,21 @@ impl Settings {
     }
 
     pub fn enabled(&self) -> Vec<Metric> {
-        Metric::ALL
-            .iter()
-            .copied()
-            .filter(|m| self.metrics & m.bit() != 0)
-            .collect()
+        let mut v = Vec::new();
+        for m in Metric::ALL {
+            if self.metrics & m.bit() != 0 {
+                v.push(m);
+            }
+            if m == Metric::Disk {
+                v.extend(drives::letters(self.drives).map(Metric::Drive));
+            }
+        }
+        v
+    }
+
+    /// Bits of the metrics whose counters are needed.
+    pub fn counters(&self) -> u32 {
+        self.enabled().iter().fold(0, |bits, m| bits | m.bit())
     }
 }
 
@@ -441,6 +474,16 @@ pub fn set_autostart(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drives_follow_the_disk() {
+        let s = Settings { metrics: Metric::Gpu.bit() | Metric::Disk.bit(), drives: 0b1100, ..Settings::default() };
+        assert_eq!(s.enabled(), [Metric::Disk, Metric::Drive(2), Metric::Drive(3), Metric::Gpu]);
+        let s = Settings { metrics: Metric::Cpu.bit(), drives: 1 << 2, ..Settings::default() };
+        assert_eq!(s.enabled(), [Metric::Cpu, Metric::Drive(2)]);
+        assert_eq!(s.counters(), Metric::Cpu.bit() | Metric::Drive(0).bit());
+        assert_eq!(Metric::Drive(2).caption(), "C:");
+    }
 
     #[test]
     fn autostart_repair() {

@@ -1,6 +1,6 @@
 [package]
 name = "barograph"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2024"
 description = "CPU, memory, disk, network and GPU graphs on the Windows taskbar"
 authors = ["Tsprnay"]
@@ -20,6 +20,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Accessibility",
 ] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -30,6 +31,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Registry",
