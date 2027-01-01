@@ -69,17 +69,27 @@ The exe is not code-signed, so Windows may show a SmartScreen warning on first s
 
 ## On a Mac
 
-For macOS 12 or later, on Apple silicon and Intel. Download `Barograph.dmg` from the
-[latest release](../../releases/latest), open it and drag Barograph to Applications.
+For macOS 12 or later, on Apple silicon and Intel. Paste this into Terminal; it installs the
+latest release into Applications and starts it:
 
-The app is not signed with an Apple certificate, so macOS blocks the first start. Allow it
-in **System Settings → Privacy & Security → Open Anyway**.
+```
+curl -fL -o /tmp/Barograph.dmg https://github.com/Tsprnay/barograph/releases/latest/download/Barograph.dmg &&
+hdiutil attach -quiet /tmp/Barograph.dmg &&
+{ pkill -x barograph; rm -rf /Applications/Barograph.app; cp -R /Volumes/Barograph/Barograph.app /Applications/; } &&
+hdiutil detach -quiet /Volumes/Barograph &&
+open /Applications/Barograph.app
+```
+
+Or download `Barograph.dmg` from the [latest release](../../releases/latest), open it and drag
+Barograph to Applications. The app is not signed with an Apple certificate, so macOS blocks
+the first start of a copy from the browser. Allow it in **System Settings → Privacy &
+Security → Open Anyway**.
 
 Click the graphs for the menu, hover for details. Differences from Windows:
 
 - The disk graph shows how much is read and written, and there is none per disk.
 - The apps that use the most are listed for CPU and memory, and only your own.
-- It does not update itself. To update, replace the app with the new one.
+- It does not update itself. To update, run the command above again.
 
 To uninstall, untick **Open at login**, quit Barograph and move it to the Trash.
 
