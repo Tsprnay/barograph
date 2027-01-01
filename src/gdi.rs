@@ -1,5 +1,5 @@
 //! What the renderer needs from Windows: a canvas is pushed to the screen with
-//! UpdateLayeredWindow. GDI is only used to rasterise text into coverage masks (GDI itself
+//! UpdateLayeredWindow, or drawn on the acrylic of a glass window. GDI is only used to rasterise text into coverage masks (GDI itself
 //! does not write alpha).
 
 use std::collections::HashMap;
@@ -8,15 +8,42 @@ use std::rc::Rc;
 use crate::render::{Canvas, FontKey, Mask};
 use crate::util::wide;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 impl Canvas {
     /// Present to a layered window (its size becomes the canvas size).
     pub fn present(&self, hwnd: HWND) -> bool {
+        self.with_bitmap(|mem| unsafe {
+            let size = SIZE { cx: self.w, cy: self.h };
+            let src = POINT { x: 0, y: 0 };
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let none = std::ptr::null_mut();
+            UpdateLayeredWindow(hwnd, none, std::ptr::null(), &size, mem, &src, 0, &bf, ULW_ALPHA) != 0
+        })
+    }
+
+    /// Draws on a visible glass window of the same size. The copy keeps the alpha, and the
+    /// acrylic shows through it.
+    pub fn draw(&self, hwnd: HWND) -> bool {
+        self.with_bitmap(|mem| unsafe {
+            let dc = GetDC(hwnd);
+            let ok = BitBlt(dc, 0, 0, self.w, self.h, mem, 0, 0, SRCCOPY) != 0;
+            ReleaseDC(hwnd, dc);
+            ok
+        })
+    }
+
+    fn with_bitmap(&self, f: impl FnOnce(HDC) -> bool) -> bool {
         unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            let mem = CreateCompatibleDC(screen);
+            let mem = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
             bi.bmiHeader = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -33,23 +60,31 @@ impl Canvas {
             if !bmp.is_null() && !bits.is_null() {
                 std::ptr::copy_nonoverlapping(self.px.as_ptr(), bits as *mut u32, self.px.len());
                 let old = SelectObject(mem, bmp);
-                let size = SIZE { cx: self.w, cy: self.h };
-                let src = POINT { x: 0, y: 0 };
-                let bf = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                ok = UpdateLayeredWindow(hwnd, screen, std::ptr::null(), &size, mem, &src, 0, &bf, ULW_ALPHA) != 0;
+                ok = f(mem);
                 SelectObject(mem, old);
                 DeleteObject(bmp);
             }
             DeleteDC(mem);
-            ReleaseDC(std::ptr::null_mut(), screen);
             ok
         }
     }
+}
+
+/// Puts acrylic behind a window and rounds its corners. False before Windows 11 22H2.
+pub fn make_glass(hwnd: HWND) -> bool {
+    let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
+        && attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
+        && unsafe { DwmExtendFrameIntoClientArea(hwnd, &all) } >= 0
+}
+
+/// The acrylic follows this, not the theme of the taskbar.
+pub fn set_dark(hwnd: HWND, dark: bool) {
+    attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
+}
+
+fn attribute(hwnd: HWND, which: i32, value: i32) -> bool {
+    unsafe { DwmSetWindowAttribute(hwnd, which as u32, &value as *const i32 as *const _, 4) >= 0 }
 }
 
 /// Fonts cached by pixel size; created against the strip's DPI by the caller.

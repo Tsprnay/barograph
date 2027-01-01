@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use crate::gdi;
 use crate::autostart;
 use crate::drives;
 use crate::explorer::{Clock, Locator};
@@ -140,6 +141,8 @@ struct Hover {
 pub struct App {
     host: HWND,
     card: HWND,
+    /// The card is a glass window, not a layered one.
+    glass: bool,
     card_visible: bool,
     settings: Settings,
     sampler: Sampler,
@@ -675,7 +678,7 @@ impl App {
             let d = self.sampler.data.lock().unwrap_or_else(|e| e.into_inner());
             d.top.as_ref().filter(|t| t.metric == m).map(|t| t.apps.clone()).unwrap_or_default()
         };
-        let c = view::card(&mut self.text, m, &view, &apps, &self.settings, light, dpi);
+        let c = view::card(&mut self.text, m, &view, &apps, &self.settings, light, dpi, self.glass);
         let (w, h) = (c.w, c.h);
 
         // Next to the tile, on the screen side of the taskbar.
@@ -701,10 +704,17 @@ impl App {
         unsafe {
             SetWindowPos(self.card, HWND_TOPMOST, cx, cy, w, h, SWP_NOACTIVATE);
         }
-        c.present(self.card);
+        if self.glass {
+            gdi::set_dark(self.card, !light);
+        } else {
+            c.present(self.card);
+        }
         if !self.card_visible {
             unsafe { ShowWindow(self.card, SW_SHOWNOACTIVATE) };
             self.card_visible = true;
+        }
+        if self.glass {
+            c.draw(self.card);
         }
     }
 
@@ -1244,6 +1254,10 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         if msg == WM_MOUSEACTIVATE {
             return MA_NOACTIVATE as LRESULT;
         }
+        // Acrylic turns into a flat color in an inactive window, and the card is never active.
+        if msg == WM_NCACTIVATE {
+            return DefWindowProcW(hwnd, msg, 1, lp);
+        }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
@@ -1287,20 +1301,30 @@ pub fn run(startup: bool) {
             inst,
             std::ptr::null(),
         );
-        let card = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            wide(CARD_CLASS).as_ptr(),
-            wide("Barograph card").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            host,
-            std::ptr::null_mut(),
-            inst,
-            std::ptr::null(),
-        );
+        let create_card = |layered: u32| {
+            CreateWindowExW(
+                layered | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                wide(CARD_CLASS).as_ptr(),
+                wide("Barograph card").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                host,
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            )
+        };
+        let mut card = create_card(0);
+        let glass = gdi::make_glass(card);
+        if glass {
+            SendMessageW(card, WM_NCACTIVATE, 1, 0);
+        } else {
+            DestroyWindow(card);
+            card = create_card(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        }
         let settings = Settings::load();
         lang::set(&settings.language);
         let sampler = {
@@ -1313,6 +1337,7 @@ pub fn run(startup: bool) {
         let app = App {
             host,
             card,
+            glass,
             card_visible: false,
             settings,
             sampler,

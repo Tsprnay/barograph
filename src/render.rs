@@ -231,6 +231,16 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         }
     }
 
+    if st.kind == Kind::Capsules {
+        // Two series share the height and grow away from the middle.
+        let half = if series.len() > 1 { (ih - (1.5 * st.unit).round().max(1.0) as i32) / 2 } else { ih };
+        for (i, s) in series.iter().enumerate() {
+            let top = if i == 0 { iy } else { iy + ih - half };
+            capsules(c, (ix, top, iw, half), s.values, step, i > 0, st);
+        }
+        return;
+    }
+
     // Half the line width, plus a little for antialiasing.
     let half = if classic { 0.6 } else { (LINE / 2.0 * st.unit).max(0.6) };
     // The plate keeps the curve off its rounded edges.
@@ -272,11 +282,6 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
                 }
                 k += 1;
             }
-            continue;
-        }
-
-        if st.kind == Kind::Capsules && s.line == Line::Solid {
-            capsules(c, (ix, iy, iw, ih), v, step, st);
             continue;
         }
 
@@ -387,7 +392,8 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
 }
 
 /// Each capsule shows the peak of the samples it covers, the newest at the right edge.
-fn capsules(c: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32), v: &[f32], step: f32, st: &GraphStyle) {
+/// `down`: they fill from the top.
+fn capsules(c: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32), v: &[f32], step: f32, down: bool, st: &GraphStyle) {
     let wide = (3.0 * st.unit).round().max(2.0) as i32;
     let gap = (1.5 * st.unit).round().max(1.0) as i32;
     let count = (w + gap) / (wide + gap);
@@ -397,9 +403,10 @@ fn capsules(c: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32), v: &[f32], step:
         let from = (k as f32 * samples).floor() as usize;
         let to = (((k + 1) as f32 * samples).ceil() as usize).max(from + 1);
         let peak = v.iter().rev().skip(from).take(to - from).fold(0f32, |m, x| m.max(*x));
-        let top = (y + h) as f32 - peak.clamp(0.0, 1.0) * h as f32;
+        let level = peak.clamp(0.0, 1.0) * h as f32;
         for py in y..y + h {
-            let full = ((py + 1) as f32 - top).clamp(0.0, 1.0);
+            let from_start = if down { py - y } else { y + h - 1 - py };
+            let full = (level - from_start as f32).clamp(0.0, 1.0);
             for px in left..left + wide {
                 c.blend(px, py, st.color, (0.2 + 0.75 * full) * round_coverage((left, y, wide, h), wide as f32 / 2.0, px, py));
             }

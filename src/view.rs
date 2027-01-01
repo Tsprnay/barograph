@@ -340,8 +340,18 @@ pub fn card_points(st: &Settings) -> usize {
 }
 
 /// Draws the card of a metric. `apps`: the apps that use most of it, if there is such a
-/// list; empty until it is there.
-pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st: &Settings, light: bool, dpi: u32) -> Canvas {
+/// list; empty until it is there. `glass`: the window has a see-through background of its own.
+#[allow(clippy::too_many_arguments)]
+pub fn card(
+    text: &mut Text,
+    m: Metric,
+    view: &View,
+    apps: &[(String, f64)],
+    st: &Settings,
+    light: bool,
+    dpi: u32,
+    glass: bool,
+) -> Canvas {
     let p = |v| px(v, dpi);
     let bits = st.bits;
     let data = tile_data(m, view, bits);
@@ -407,9 +417,13 @@ pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st:
     let h = h + if has_apps { rule_h + apps::TOP as i32 * (row_h + p(2)) } else { 0 };
 
     let mut c = Canvas::new(w, h);
-    let corner = p(if cfg!(windows) { 8 } else { 12 }) as f32;
-    c.round_rect(0, 0, w, h, corner, bg(light), 0.97);
-    c.round_rect_outline(0, 0, w, h, corner, fgc, if light { 0.14 } else { 0.2 });
+    if glass {
+        // Acrylic takes on any color from behind, macOS keeps its glass readable itself.
+        c.fill(0, 0, w, h, bg(light), if cfg!(windows) { 0.6 } else { 0.0 });
+    } else {
+        c.round_rect(0, 0, w, h, p(8) as f32, bg(light), 0.97);
+        c.round_rect_outline(0, 0, w, h, p(8) as f32, fgc, if light { 0.14 } else { 0.2 });
+    }
     let mut y = pad;
     c.draw_mask(pad, y, &title_m, fgc, 1.0);
     c.draw_mask(w - pad - head_m.w, y, &head_m, color, 1.0);
@@ -417,7 +431,7 @@ pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st:
     let series: Vec<Series> = data.series.iter().map(|(v, l)| Series { values: v, line: *l }).collect();
     let kind = Kind::from_u32(st.style);
     let style = GraphStyle { color, kind, unit: dpi as f32 / 96.0 };
-    if !matches!(kind, Kind::Classic | Kind::Mac) {
+    if matches!(kind, Kind::Line | Kind::Soft | Kind::Bars) {
         // A faint baseline so a quiet graph still reads as a graph.
         c.fill(pad, y + gh - 1, w - 2 * pad, 1, fgc, 0.12);
     }

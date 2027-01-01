@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, available, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_core_graphics::{CGBitmapContextCreateImage, CGColorSpace};
 use objc2_foundation::*;
@@ -26,6 +26,7 @@ use crate::settings::{Display, HISTORIES, INTERVALS, Metric, Settings, network_b
 use crate::view::{self, Rect, Tile, View, Widths, fg, lists_apps, px};
 
 const CARD_DELAY: f64 = 0.4;
+const CARD_CORNER: i32 = 16;
 
 /// An item that finds no room in the menu bar (the notch takes a lot of it) is not shown
 /// at all. For this long after a start or a change, narrower looks are tried then.
@@ -62,6 +63,8 @@ struct App {
     item: Retained<NSStatusItem>,
     card: Retained<NSPanel>,
     card_image: Retained<NSImageView>,
+    /// Blurs what is behind the card before macOS 26, which has real glass.
+    blur: Option<Retained<NSVisualEffectView>>,
     settings: Settings,
     sampler: Sampler,
     text: Text,
@@ -212,9 +215,14 @@ impl App {
             d.top.as_ref().filter(|t| t.metric == tile.metric).map(|t| t.apps.clone()).unwrap_or_default()
         };
         let view = self.view(view::card_points(&self.settings));
-        let mut c = view::card(&mut self.text, tile.metric, &view, &apps, &self.settings, light, self.dpi);
+        let mut c = view::card(&mut self.text, tile.metric, &view, &apps, &self.settings, light, self.dpi, true);
         let size = NSSize::new(self.points(c.w), self.points(c.h));
         self.card_image.setImage(image(&mut c, self.dpi).as_deref());
+        if let Some(blur) = &self.blur {
+            let mut shape = Canvas::new(c.w, c.h);
+            shape.round_rect(0, 0, c.w, c.h, px(CARD_CORNER, self.dpi) as f32, fg(true), 1.0);
+            blur.setMaskImage(image(&mut shape, self.dpi).as_deref());
+        }
 
         // Under the tile, on the same screen.
         let x = self.inset(&button) + self.points(tile.rect.x);
@@ -228,6 +236,7 @@ impl App {
         let bottom = window.frame().origin.y - size.height - 6.0;
         self.card.setFrame_display(NSRect::new(NSPoint::new(left.round(), bottom.round()), size), true);
         self.card.orderFrontRegardless();
+        self.card.invalidateShadow();
     }
 
     fn hide_card(&mut self) {
@@ -496,13 +505,28 @@ fn start(mtm: MainThreadMarker, delegate: &Delegate) {
     );
     card.setOpaque(false);
     card.setBackgroundColor(Some(&NSColor::clearColor()));
-    card.setHasShadow(false);
+    card.setHasShadow(true);
     card.setIgnoresMouseEvents(true);
     card.setHidesOnDeactivate(false);
     card.setLevel(NSPopUpMenuWindowLevel);
     card.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
     let card_image = NSImageView::new(mtm);
-    card.setContentView(Some(&card_image));
+    let blur = if available!(macos = 26.0) {
+        let glass = NSGlassEffectView::new(mtm);
+        glass.setCornerRadius(CARD_CORNER as f64);
+        glass.setContentView(Some(&card_image));
+        card.setContentView(Some(&glass));
+        None
+    } else {
+        let blur = NSVisualEffectView::new(mtm);
+        blur.setMaterial(NSVisualEffectMaterial::Popover);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setState(NSVisualEffectState::Active);
+        card_image.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        blur.addSubview(&card_image);
+        card.setContentView(Some(&blur));
+        Some(blur)
+    };
 
     // Drawing goes on in the main thread; a sample that finds it busy is drawn with the next.
     let notify = || DispatchQueue::main().exec_async(|| { with_app(App::on_sample); });
@@ -517,6 +541,7 @@ fn start(mtm: MainThreadMarker, delegate: &Delegate) {
         item,
         card,
         card_image,
+        blur,
         settings,
         sampler,
         text: Text::new(),
