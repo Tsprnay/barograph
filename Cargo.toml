@@ -7,7 +7,7 @@ authors = ["Tsprnay"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Tsprnay/barograph"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 taskbar-widgets = "1.1"
 # Only for UI Automation and JSON, which are COM and not in windows-sys.
 windows = { version = "0.62", features = [
@@ -44,6 +44,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-foundation = "0.3"
 
 [build-dependencies]
 embed-manifest = "1.5"

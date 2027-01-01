@@ -1,15 +1,11 @@
-//! Software rendering into a premultiplied BGRA buffer, pushed to the screen with
-//! UpdateLayeredWindow. GDI is only used to rasterise text into coverage masks
-//! (GDI itself does not write alpha).
-
-use std::collections::HashMap;
-use std::rc::Rc;
+//! Software rendering into a premultiplied BGRA buffer. Showing it and rasterising text
+//! are up to the system: gdi.rs and mac/text.rs.
 
 use crate::lang::{t, tr};
-use crate::util::wide;
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+#[cfg(windows)]
+pub use crate::gdi::Text;
+#[cfg(target_os = "macos")]
+pub use crate::mac::text::Text;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -118,45 +114,6 @@ impl Canvas {
         self.draw_mask(x - 1, y - 1, &dm, halo, 0.75);
         self.draw_mask(x, y, m, c, 1.0);
     }
-
-    /// Present to a layered window (its size becomes the canvas size).
-    pub fn present(&self, hwnd: HWND) -> bool {
-        unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.w,
-                biHeight: -self.h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            let mut ok = false;
-            if !bmp.is_null() && !bits.is_null() {
-                std::ptr::copy_nonoverlapping(self.px.as_ptr(), bits as *mut u32, self.px.len());
-                let old = SelectObject(mem, bmp);
-                let size = SIZE { cx: self.w, cy: self.h };
-                let src = POINT { x: 0, y: 0 };
-                let bf = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                ok = UpdateLayeredWindow(hwnd, screen, std::ptr::null(), &size, mem, &src, 0, &bf, ULW_ALPHA) != 0;
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-            }
-            DeleteDC(mem);
-            ReleaseDC(std::ptr::null_mut(), screen);
-            ok
-        }
-    }
 }
 
 // ---------------------------------------------------------------- text
@@ -171,143 +128,6 @@ pub struct Mask {
 pub struct FontKey {
     pub px: i32,
     pub bold: bool,
-}
-
-/// Fonts cached by pixel size; created against the strip's DPI by the caller.
-pub struct Text {
-    fonts: HashMap<FontKey, HFONT>,
-    /// Rasterised texts: captions and most values come back again and again.
-    masks: HashMap<(FontKey, String), Rc<Mask>>,
-    dc: HDC,
-}
-
-const MAX_MASKS: usize = 128;
-
-impl Text {
-    pub fn new() -> Text {
-        Text { fonts: HashMap::new(), masks: HashMap::new(), dc: unsafe { CreateCompatibleDC(std::ptr::null_mut()) } }
-    }
-
-    fn font(&mut self, k: FontKey) -> HFONT {
-        if let Some(f) = self.fonts.get(&k) {
-            return *f;
-        }
-        let make = |face: &str| unsafe {
-            let face = wide(face);
-            CreateFontW(
-                -k.px,
-                0,
-                0,
-                0,
-                if k.bold { 600 } else { 400 },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                0,
-                face.as_ptr(),
-            )
-        };
-        // Segoe UI Variable is Windows 11's UI font; GDI silently substitutes a
-        // missing face, so check what we actually got.
-        let mut f = make("Segoe UI Variable Text");
-        unsafe {
-            let old = SelectObject(self.dc, f);
-            let mut name = [0u16; 64];
-            let n = GetTextFaceW(self.dc, name.len() as i32, name.as_mut_ptr());
-            SelectObject(self.dc, old);
-            if !String::from_utf16_lossy(&name[..n.max(0) as usize]).starts_with("Segoe UI Variable") {
-                DeleteObject(f);
-                f = make("Segoe UI");
-            }
-        }
-        self.fonts.insert(k, f);
-        f
-    }
-
-    pub fn measure(&mut self, s: &str, k: FontKey) -> (i32, i32) {
-        let f = self.font(k);
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        unsafe {
-            let old = SelectObject(self.dc, f);
-            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut sz);
-            SelectObject(self.dc, old);
-        }
-        (sz.cx, sz.cy)
-    }
-
-    /// Coverage mask of the text; its height is the font's line height.
-    pub fn mask(&mut self, s: &str, k: FontKey) -> Rc<Mask> {
-        let key = (k, s.to_string());
-        if let Some(m) = self.masks.get(&key) {
-            return m.clone();
-        }
-        if self.masks.len() >= MAX_MASKS {
-            self.masks.clear();
-        }
-        let m = Rc::new(self.rasterise(s, k));
-        self.masks.insert(key, m.clone());
-        m
-    }
-
-    fn rasterise(&mut self, s: &str, k: FontKey) -> Mask {
-        let (w, h) = self.measure(s, k);
-        let (w, h) = (w.max(1) + 2, h.max(1));
-        let f = self.font(k);
-        let txt: Vec<u16> = s.encode_utf16().collect();
-        let mut data = vec![0u8; (w * h) as usize];
-        unsafe {
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(self.dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            if bmp.is_null() || bits.is_null() {
-                return Mask { w, h, data };
-            }
-            let oldb = SelectObject(self.dc, bmp);
-            let oldf = SelectObject(self.dc, f);
-            SetBkMode(self.dc, TRANSPARENT as _);
-            SetTextColor(self.dc, 0x00FF_FFFF);
-            TextOutW(self.dc, 1, 0, txt.as_ptr(), txt.len() as i32);
-            GdiFlush();
-            let src = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
-            for (d, s) in data.iter_mut().zip(src) {
-                let v = ((s >> 8) & 0xFF) as f32 / 255.0;
-                // Slight gamma lift: grey-scale AA text looks thin on a transparent strip.
-                *d = (v.powf(0.85) * 255.0).round() as u8;
-            }
-            SelectObject(self.dc, oldf);
-            SelectObject(self.dc, oldb);
-            DeleteObject(bmp);
-        }
-        Mask { w, h, data }
-    }
-
-    pub fn clear(&mut self) {
-        self.masks.clear();
-        for (_, f) in self.fonts.drain() {
-            unsafe { DeleteObject(f) };
-        }
-    }
-}
-
-impl Drop for Text {
-    fn drop(&mut self) {
-        self.clear();
-        unsafe { DeleteDC(self.dc) };
-    }
 }
 
 // ---------------------------------------------------------------- graphs

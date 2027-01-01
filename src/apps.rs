@@ -4,8 +4,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 
 /// Rows on the card.
@@ -15,6 +18,7 @@ pub const TOP: usize = 5;
 const SHORTEST: Duration = Duration::from_millis(200);
 
 /// Start of SYSTEM_PROCESS_INFORMATION; windows-sys has the times as reserved bytes.
+#[cfg(windows)]
 #[repr(C)]
 struct Entry {
     next: u32,
@@ -31,13 +35,13 @@ struct Entry {
     pid: usize,
 }
 
-struct Process {
-    pid: u32,
-    created: u64,
-    name: String,
+pub struct Process {
+    pub pid: u32,
+    pub created: u64,
+    pub name: String,
     /// CPU time used so far, in 100 ns.
-    time: u64,
-    memory: u64,
+    pub time: u64,
+    pub memory: u64,
 }
 
 pub struct Apps {
@@ -47,12 +51,20 @@ pub struct Apps {
     since: Instant,
     cpu: Option<Vec<(String, f64)>>,
     /// Reused between readings; u64 keeps the entries aligned.
+    #[cfg(windows)]
     buf: Vec<u64>,
 }
 
 impl Apps {
     pub fn new() -> Apps {
-        let mut a = Apps { list: Vec::new(), before: HashMap::new(), since: Instant::now(), cpu: None, buf: Vec::new() };
+        let mut a = Apps {
+            list: Vec::new(),
+            before: HashMap::new(),
+            since: Instant::now(),
+            cpu: None,
+            #[cfg(windows)]
+            buf: Vec::new(),
+        };
         a.list = a.processes();
         a.remember();
         a
@@ -69,8 +81,7 @@ impl Apps {
         if elapsed < SHORTEST {
             return;
         }
-        let cores = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
-        let all = elapsed.as_secs_f64() * 1e7 * cores as f64;
+        let all = elapsed.as_secs_f64() * 1e7 * cores() as f64;
         let shares = self.list.iter().map(|p| {
             let before = self.before.get(&(p.pid, p.created)).copied().unwrap_or(0);
             (p.name.as_str(), p.time.saturating_sub(before) as f64 / all)
@@ -84,7 +95,7 @@ impl Apps {
         self.cpu.clone()
     }
 
-    /// Bytes of private working set, the figure Task Manager shows.
+    /// Bytes, the figure Task Manager or Activity Monitor shows.
     pub fn by_memory(&self) -> Vec<(String, f64)> {
         // Holds compressed pages of all the others, so Task Manager leaves it out as well.
         let apps = self.list.iter().filter(|p| p.name != "Memory Compression");
@@ -108,6 +119,12 @@ impl Apps {
         top(most.into_iter())
     }
 
+    #[cfg(target_os = "macos")]
+    fn processes(&mut self) -> Vec<Process> {
+        crate::mac::processes::list()
+    }
+
+    #[cfg(windows)]
     fn processes(&mut self) -> Vec<Process> {
         let mut tries = 0;
         loop {
@@ -145,6 +162,16 @@ impl Apps {
             at = unsafe { at.add(e.next as usize) };
         }
     }
+}
+
+#[cfg(windows)]
+fn cores() -> u32 {
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
+}
+
+#[cfg(target_os = "macos")]
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// Adds up processes of the same name and keeps the biggest.

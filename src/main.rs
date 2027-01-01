@@ -1,27 +1,55 @@
 //! Barograph: Task Manager style performance graphs (CPU, memory, disk,
-//! network, GPU) drawn right on the Windows taskbar.
+//! network, GPU) drawn right on the Windows taskbar or in the menu bar of macOS.
 
 #![windows_subsystem = "windows"]
 
-mod app;
 mod apps;
 mod drives;
-mod explorer;
 mod lang;
 mod metrics;
-mod monitors;
-mod package;
-mod placement;
-mod protocol;
 mod render;
 mod settings;
-mod updater;
 mod util;
+mod view;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+#[cfg(windows)]
+mod app;
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+mod counters;
+#[cfg(windows)]
+mod explorer;
+#[cfg(windows)]
+mod gdi;
+#[cfg(windows)]
+mod monitors;
+#[cfg(windows)]
+mod package;
+#[cfg(windows)]
+mod placement;
+#[cfg(windows)]
+mod protocol;
+#[cfg(windows)]
+mod store;
+#[cfg(windows)]
+mod updater;
 
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac::store;
+
+#[cfg(target_os = "macos")]
 fn main() {
+    mac::run();
+}
+
+#[cfg(windows)]
+fn main() {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
     let has = |arg: &str| std::env::args().any(|a| a == arg);
     if has(updater::ARG_CHECK) {
         return;
@@ -39,7 +67,7 @@ fn main() {
         return;
     }
     updater::clean_up();
-    settings::prepare_autostart();
+    autostart::prepare();
     app::run(has(updater::ARG_STARTUP));
     unsafe { CloseHandle(mutex) };
 }

@@ -2,7 +2,6 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
 pub struct Lang {
     pub code: &'static str,
@@ -38,19 +37,27 @@ fn for_locale(locale: &str) -> usize {
     }
 }
 
-fn windows_language() -> usize {
+fn system_language() -> usize {
     static CACHE: OnceLock<usize> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let mut buf = [0u16; 85];
-        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
-        let len = (n.max(1) - 1) as usize;
-        for_locale(&String::from_utf16_lossy(&buf[..len]))
-    })
+    *CACHE.get_or_init(|| for_locale(&system_locale()))
+}
+
+#[cfg(windows)]
+fn system_locale() -> String {
+    use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+    let mut buf = [0u16; 85];
+    let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+}
+
+#[cfg(target_os = "macos")]
+fn system_locale() -> String {
+    objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|l| l.to_string()).unwrap_or_default()
 }
 
 pub fn current() -> &'static Lang {
     let i = match CHOICE.load(Ordering::Relaxed) {
-        AUTO => windows_language(),
+        AUTO => system_language(),
         i => i,
     };
     &LANGS[i]
