@@ -62,6 +62,8 @@
         "style_bars": "Staven",
         "style_classic": "Zoals Taakbeheer (kader en raster)",
         "style_grid": "Kader en raster",
+        "style_mac": "Zoals macOS (afgerond en vloeiend)",
+        "style_capsules": "Capsules",
         "colored_graphs": "Gekleurde grafieken",
         "background": "Achtergrond",
         "refresh_rate": "Verversingssnelheid",

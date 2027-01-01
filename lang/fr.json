@@ -62,6 +62,8 @@
         "style_bars": "Barres",
         "style_classic": "Comme le Gestionnaire des tâches (cadre et grille)",
         "style_grid": "Cadre et grille",
+        "style_mac": "Comme macOS (arrondi et lissé)",
+        "style_capsules": "Capsules",
         "colored_graphs": "Graphiques en couleur",
         "background": "Arrière-plan",
         "refresh_rate": "Fréquence d'actualisation",

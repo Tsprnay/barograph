@@ -62,6 +62,8 @@
         "style_bars": "Столбики",
         "style_classic": "Как в диспетчере задач (рамка и сетка)",
         "style_grid": "Рамка и сетка",
+        "style_mac": "Как в macOS (скруглённый и плавный)",
+        "style_capsules": "Капсулы",
         "colored_graphs": "Цветные графики",
         "background": "Подложка",
         "refresh_rate": "Частота обновления",

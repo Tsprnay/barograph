@@ -62,6 +62,8 @@
         "style_bars": "Barras",
         "style_classic": "Como el Administrador de tareas (marco y cuadrícula)",
         "style_grid": "Marco y cuadrícula",
+        "style_mac": "Como macOS (redondeado y suave)",
+        "style_capsules": "Cápsulas",
         "colored_graphs": "Gráficos en color",
         "background": "Fondo",
         "refresh_rate": "Frecuencia de actualización",

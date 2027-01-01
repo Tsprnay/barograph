@@ -62,6 +62,8 @@
         "style_bars": "Bars",
         "style_classic": "Like Task Manager (frame and grid)",
         "style_grid": "Frame and grid",
+        "style_mac": "Like macOS (rounded and smooth)",
+        "style_capsules": "Capsules",
         "colored_graphs": "Colored graphs",
         "background": "Background",
         "refresh_rate": "Refresh rate",

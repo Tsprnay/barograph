@@ -162,7 +162,10 @@ pub fn lists_apps(m: Metric) -> bool {
     matches!(m, Metric::Cpu | Metric::Memory) || (m == Metric::Gpu && cfg!(windows))
 }
 
-fn metric_color(m: Metric, light: bool) -> Rgb {
+fn metric_color(m: Metric, light: bool, kind: Kind) -> Rgb {
+    if matches!(kind, Kind::Mac | Kind::Capsules) {
+        return system_color(m, light);
+    }
     match (m, light) {
         (Metric::Cpu, true) => Rgb(17, 125, 187),
         (Metric::Cpu, false) => Rgb(64, 172, 240),
@@ -174,6 +177,22 @@ fn metric_color(m: Metric, light: bool) -> Rgb {
         (Metric::Network | Metric::Download | Metric::Upload, false) => Rgb(240, 146, 56),
         (Metric::Gpu, true) => Rgb(0, 134, 146),
         (Metric::Gpu, false) => Rgb(70, 202, 216),
+    }
+}
+
+/// The system colors of macOS, darker where they would be hard to read on a light bar.
+fn system_color(m: Metric, light: bool) -> Rgb {
+    match (m, light) {
+        (Metric::Cpu, true) => Rgb(0, 122, 255),
+        (Metric::Cpu, false) => Rgb(10, 132, 255),
+        (Metric::Memory, true) => Rgb(175, 82, 222),
+        (Metric::Memory, false) => Rgb(191, 90, 242),
+        (Metric::Disk | Metric::Drive(_), true) => Rgb(36, 150, 65),
+        (Metric::Disk | Metric::Drive(_), false) => Rgb(48, 209, 88),
+        (Metric::Network | Metric::Download | Metric::Upload, true) => Rgb(225, 112, 0),
+        (Metric::Network | Metric::Download | Metric::Upload, false) => Rgb(255, 159, 10),
+        (Metric::Gpu, true) => Rgb(0, 140, 165),
+        (Metric::Gpu, false) => Rgb(106, 196, 220),
     }
 }
 
@@ -274,7 +293,7 @@ pub fn draw_tile(c: &mut Canvas, text: &mut Text, t: &Tile, view: &View, st: &Se
     let p = |v| px(v, dpi);
     let fgc = fg(light);
     let data = tile_data(t.metric, view, st.bits);
-    let color = if st.colored { metric_color(t.metric, light) } else { fgc };
+    let color = if st.colored { metric_color(t.metric, light, Kind::from_u32(st.style)) } else { fgc };
     if let Some(g) = t.graph {
         let series: Vec<Series> = data.series.iter().map(|(v, l)| Series { values: v, line: *l }).collect();
         let style = GraphStyle { color, kind: Kind::from_u32(st.style), unit: dpi as f32 / 96.0 };
@@ -327,7 +346,7 @@ pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st:
     let bits = st.bits;
     let data = tile_data(m, view, bits);
     let last = view.last();
-    let color = metric_color(m, light);
+    let color = metric_color(m, light, Kind::from_u32(st.style));
     let fgc = fg(light);
 
     let rows: Vec<(&str, String)> = match m {
@@ -388,8 +407,9 @@ pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st:
     let h = h + if has_apps { rule_h + apps::TOP as i32 * (row_h + p(2)) } else { 0 };
 
     let mut c = Canvas::new(w, h);
-    c.round_rect(0, 0, w, h, p(8) as f32, bg(light), 0.97);
-    c.round_rect_outline(0, 0, w, h, p(8) as f32, fgc, if light { 0.14 } else { 0.2 });
+    let corner = p(if cfg!(windows) { 8 } else { 12 }) as f32;
+    c.round_rect(0, 0, w, h, corner, bg(light), 0.97);
+    c.round_rect_outline(0, 0, w, h, corner, fgc, if light { 0.14 } else { 0.2 });
     let mut y = pad;
     c.draw_mask(pad, y, &title_m, fgc, 1.0);
     c.draw_mask(w - pad - head_m.w, y, &head_m, color, 1.0);
@@ -397,7 +417,7 @@ pub fn card(text: &mut Text, m: Metric, view: &View, apps: &[(String, f64)], st:
     let series: Vec<Series> = data.series.iter().map(|(v, l)| Series { values: v, line: *l }).collect();
     let kind = Kind::from_u32(st.style);
     let style = GraphStyle { color, kind, unit: dpi as f32 / 96.0 };
-    if kind != Kind::Classic {
+    if !matches!(kind, Kind::Classic | Kind::Mac) {
         // A faint baseline so a quiet graph still reads as a graph.
         c.fill(pad, y + gh - 1, w - 2 * pad, 1, fgc, 0.12);
     }

@@ -62,6 +62,8 @@
         "style_bars": "Balken",
         "style_classic": "Wie im Task-Manager (Rahmen und Gitter)",
         "style_grid": "Rahmen und Raster",
+        "style_mac": "Wie macOS (abgerundet und weich)",
+        "style_capsules": "Kapseln",
         "colored_graphs": "Farbige Diagramme",
         "background": "Hintergrund",
         "refresh_rate": "Aktualisierungsrate",

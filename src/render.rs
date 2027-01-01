@@ -52,15 +52,9 @@ impl Canvas {
 
     /// Antialiased rounded rectangle.
     pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: Rgb, a: f32) {
-        let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         for yy in y.max(0)..(y + h).min(self.h) {
             for xx in x.max(0)..(x + w).min(self.w) {
-                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
-                let cx = px.clamp(x0 + r, x1 - r);
-                let cy = py.clamp(y0 + r, y1 - r);
-                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                let cov = (r - d + 0.5).clamp(0.0, 1.0);
-                self.blend(xx, yy, c, a * cov);
+                self.blend(xx, yy, c, a * round_coverage((x, y, w, h), r, xx, yy));
             }
         }
     }
@@ -116,6 +110,14 @@ impl Canvas {
     }
 }
 
+/// How much of a pixel a rounded rectangle covers.
+fn round_coverage((x, y, w, h): (i32, i32, i32, i32), r: f32, px: i32, py: i32) -> f32 {
+    let (px, py) = (px as f32 + 0.5, py as f32 + 0.5);
+    let cx = px.clamp(x as f32 + r, (x + w) as f32 - r);
+    let cy = py.clamp(y as f32 + r, (y + h) as f32 - r);
+    (r - (px - cx).hypot(py - cy) + 0.5).clamp(0.0, 1.0)
+}
+
 // ---------------------------------------------------------------- text
 
 pub struct Mask {
@@ -157,10 +159,14 @@ pub enum Kind {
     Bars = 2,
     /// Task Manager: frame, grid, tinted background and a flat fill.
     Classic = 3,
+    /// macOS: a smooth curve on a rounded tinted plate.
+    Mac = 4,
+    /// Upright capsules that fill up.
+    Capsules = 5,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Line, Kind::Soft, Kind::Bars, Kind::Classic];
+    pub const ALL: [Kind; 6] = [Kind::Line, Kind::Soft, Kind::Bars, Kind::Classic, Kind::Mac, Kind::Capsules];
 
     pub fn from_u32(v: u32) -> Kind {
         Kind::ALL.get(v as usize).copied().unwrap_or(Kind::Line)
@@ -172,6 +178,8 @@ impl Kind {
             Kind::Soft => tr(t::STYLE_SOFT),
             Kind::Bars => tr(t::STYLE_BARS),
             Kind::Classic => tr(t::STYLE_CLASSIC),
+            Kind::Mac => tr(t::STYLE_MAC),
+            Kind::Capsules => tr(t::STYLE_CAPSULES),
         }
     }
 }
@@ -182,6 +190,10 @@ pub struct GraphStyle {
     /// Px(1) on this DPI, used for line width, dash length and grid spacing.
     pub unit: f32,
 }
+
+/// Width of a line. The graphs in the menu bar of macOS are so small that peaks would run
+/// together with a wider one.
+const LINE: f32 = if cfg!(target_os = "macos") { 1.0 } else { 1.5 };
 
 /// Draws a graph. The newest value sits at the right edge and `points` values span
 /// the full width. `scroll` (sample counter) moves the Classic grid with the data.
@@ -195,6 +207,11 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         c.fill(x, y, w, h, col, 0.07);
     }
     let (ix, iy, iw, ih) = if classic { (x + 1, y + 1, w - 2, h - 2) } else { (x, y, w, h) };
+    let mac = st.kind == Kind::Mac;
+    let radius = (h as f32 * 0.25).min(8.0 * st.unit);
+    if mac {
+        c.round_rect(x, y, w, h, radius, col, 0.15);
+    }
     let points = points.max(2);
     let step = iw as f32 / (points - 1) as f32; // px per sample
 
@@ -215,8 +232,12 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
     }
 
     // Half the line width, plus a little for antialiasing.
-    let half = if classic { 0.6 } else { (0.75 * st.unit).max(0.7) };
-    let yof = |val: f32| iy as f32 + ih as f32 - val.clamp(0.0, 1.0) * (ih as f32 - 2.0 * half) - half;
+    let half = if classic { 0.6 } else { (LINE / 2.0 * st.unit).max(0.6) };
+    // The plate keeps the curve off its rounded edges.
+    let edge = if mac { half + 1.5 * st.unit } else { half };
+    let yof = |val: f32| iy as f32 + ih as f32 - val.clamp(0.0, 1.0) * (ih as f32 - 2.0 * edge) - edge;
+
+    let inside = |px: i32, py: i32| if mac { round_coverage((x, y, w, h), radius, px, py) } else { 1.0 };
 
     for s in series {
         let v = s.values;
@@ -254,18 +275,31 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
             continue;
         }
 
+        if st.kind == Kind::Capsules && s.line == Line::Solid {
+            capsules(c, (ix, iy, iw, ih), v, step, st);
+            continue;
+        }
+
         let n = v.len();
         if n < 2 {
             continue;
         }
+        // Where samples are denser than the line is wide, it follows their mean.
+        let calm = mac || (cfg!(target_os = "macos") && !classic);
+        let v = &averaged(v, if calm { (2.5 * st.unit / step).round() as usize } else { 0 });
         let right = (ix + iw) as f32;
         // Points sit on pixel centres, so flat stretches stay one crisp pixel row.
-        let pts: Vec<(f32, f32)> = (0..n)
-            .map(|j| ((right - (n - 1 - j) as f32 * step - 1.0).round() + 0.5, (yof(v[j]) - 0.5).round() + 0.5))
-            .collect();
+        let (pts, per_sample) = if mac {
+            let pts: Vec<_> = (0..n).map(|j| (right - (n - 1 - j) as f32 * step - 0.5, yof(v[j]))).collect();
+            let parts = (step / 2.0).ceil().max(1.0) as usize;
+            (smooth(&pts, parts), parts)
+        } else {
+            let at = |j: usize| ((right - (n - 1 - j) as f32 * step - 1.0).round() + 0.5, (yof(v[j]) - 0.5).round() + 0.5);
+            ((0..n).map(at).collect(), 1)
+        };
         let first = pts.iter().rposition(|p| p.0 <= ix as f32).unwrap_or(0);
 
-        if s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic) {
+        if s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic | Kind::Mac) {
             // Mean height of the line over each column, so no sample is skipped.
             let mut area = vec![(0f32, 0f32); iw as usize];
             for w in pts[first..].windows(2) {
@@ -295,7 +329,7 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
                     } else {
                         // Fades from the line down to nothing.
                         let t = ((ry as f32 + 0.5 - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
-                        0.32 * (1.0 - t)
+                        if mac { 0.5 * (1.0 - t) * inside(ix + cx as i32, ry) } else { 0.32 * (1.0 - t) }
                     };
                     c.blend(ix + cx as i32, ry, col, a * cov * width);
                 }
@@ -308,8 +342,9 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         let block = ((4.0 * dash_period / step).ceil() as i64).max(1);
         let mut cov = vec![0f32; (iw * ih) as usize];
         let mut along = 0f32;
-        for j in first..n - 1 {
-            if (scroll as i64 - (n - 1 - j) as i64).rem_euclid(block) == 0 {
+        for j in first..pts.len() - 1 {
+            let age = (n - 1) as i64 - (j / per_sample) as i64;
+            if j % per_sample == 0 && (scroll as i64 - age).rem_euclid(block) == 0 {
                 along = 0.0;
             }
             let ((x0, y0), (x1, y1)) = (pts[j], pts[j + 1]);
@@ -337,7 +372,8 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         }
         for (k, &a) in cov.iter().enumerate() {
             if a > 0.0 {
-                c.blend(ix + k as i32 % iw, iy + k as i32 / iw, col, a);
+                let (px, py) = (ix + k as i32 % iw, iy + k as i32 / iw);
+                c.blend(px, py, col, a * inside(px, py));
             }
         }
     }
@@ -348,6 +384,61 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         c.fill(x, y + 1, 1, h - 2, col, 1.0);
         c.fill(x + w - 1, y + 1, 1, h - 2, col, 1.0);
     }
+}
+
+/// Each capsule shows the peak of the samples it covers, the newest at the right edge.
+fn capsules(c: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32), v: &[f32], step: f32, st: &GraphStyle) {
+    let wide = (3.0 * st.unit).round().max(2.0) as i32;
+    let gap = (1.5 * st.unit).round().max(1.0) as i32;
+    let count = (w + gap) / (wide + gap);
+    let samples = (wide + gap) as f32 / step;
+    for k in 0..count {
+        let left = x + w - wide - k * (wide + gap);
+        let from = (k as f32 * samples).floor() as usize;
+        let to = (((k + 1) as f32 * samples).ceil() as usize).max(from + 1);
+        let peak = v.iter().rev().skip(from).take(to - from).fold(0f32, |m, x| m.max(*x));
+        let top = (y + h) as f32 - peak.clamp(0.0, 1.0) * h as f32;
+        for py in y..y + h {
+            let full = ((py + 1) as f32 - top).clamp(0.0, 1.0);
+            for px in left..left + wide {
+                c.blend(px, py, st.color, (0.2 + 0.75 * full) * round_coverage((left, y, wide, h), wide as f32 / 2.0, px, py));
+            }
+        }
+    }
+}
+
+/// Mean of `n` neighbours around each value.
+fn averaged(v: &[f32], n: usize) -> Vec<f32> {
+    let side = n / 2;
+    let mean = |i: usize| {
+        let near = &v[i.saturating_sub(side)..(i + side + 1).min(v.len())];
+        near.iter().sum::<f32>() / near.len() as f32
+    };
+    (0..v.len()).map(mean).collect()
+}
+
+/// A curve through evenly spaced points, in `parts` pieces from point to point. It never
+/// goes above or below its neighbours (monotone cubic interpolation).
+fn smooth(pts: &[(f32, f32)], parts: usize) -> Vec<(f32, f32)> {
+    let rise = |i: usize| pts[i + 1].1 - pts[i].1;
+    let slope = |i: usize| {
+        if i == 0 || i == pts.len() - 1 {
+            return 0.0;
+        }
+        let (a, b) = (rise(i - 1), rise(i));
+        if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+    };
+    let mut out = vec![pts[0]];
+    for i in 0..pts.len() - 1 {
+        let ((x0, y0), (x1, y1), m0, m1) = (pts[i], pts[i + 1], slope(i), slope(i + 1));
+        for k in 1..=parts {
+            let t = k as f32 / parts as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * m0 + (3.0 * t2 - 2.0 * t3) * y1 + (t3 - t2) * m1;
+            out.push((x0 + (x1 - x0) * t, y));
+        }
+    }
+    out
 }
 
 /// Rounds up to 1, 2 or 5 times a power of ten.
@@ -362,4 +453,21 @@ pub fn nice_ceiling(v: f64) -> f64 {
         }
     }
     10.0 * p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_stay_between_their_points() {
+        let pts = [(0.0, 5.0), (4.0, 5.0), (8.0, 0.0), (12.0, 9.0), (16.0, 10.0)];
+        let curve = smooth(&pts, 4);
+        assert_eq!(curve.len(), 17);
+        for (i, w) in pts.windows(2).enumerate() {
+            assert_eq!(curve[i * 4], w[0]);
+            let (low, high) = (w[0].1.min(w[1].1), w[0].1.max(w[1].1));
+            assert!(curve[i * 4..=i * 4 + 4].iter().all(|p| p.1 >= low - 1e-4 && p.1 <= high + 1e-4));
+        }
+    }
 }

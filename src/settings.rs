@@ -2,6 +2,7 @@
 
 use crate::drives;
 use crate::lang::{t, tr};
+use crate::render::Kind;
 use crate::store;
 use std::collections::HashMap;
 
@@ -177,7 +178,7 @@ impl Default for Settings {
             graph_size: if cfg!(target_os = "macos") { 0 } else { 1 },
             interval_ms: 1000,
             history: 60,
-            style: crate::render::Kind::Soft as u32,
+            style: if cfg!(target_os = "macos") { Kind::Mac } else { Kind::Soft } as u32,
             colored: true,
             plate: false,
             bits: false,
@@ -235,7 +236,7 @@ impl Settings {
             graph_size: get("GraphSize").unwrap_or(d.graph_size).min(2),
             interval_ms: get("IntervalMs").unwrap_or(d.interval_ms).clamp(250, 10_000),
             history: get("History").unwrap_or(d.history).clamp(10, 300),
-            style: get("Style").unwrap_or(d.style).min(3),
+            style: get("Style").unwrap_or(d.style).min(Kind::ALL.len() as u32 - 1),
             colored: b("Colored", d.colored),
             plate: b("Plate", d.plate),
             bits: b("Bits", d.bits),
