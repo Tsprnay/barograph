@@ -1,0 +1,45 @@
+# Keeps the VirusTotal table in the notes of the latest release up to date. After a release
+# it uploads the files. Later it only acts while Microsoft flags one of them.
+name: VirusTotal
+
+on:
+  workflow_call:
+    secrets:
+      VT_API_KEY:
+        required: false
+  schedule:
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: virustotal
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update the table
+        run: |
+          if [ -z "$VT_API_KEY" ]; then
+            echo "::warning::No VT_API_KEY secret, the release has no VirusTotal table"
+            exit 0
+          fi
+          tag=$(gh release view --json tagName --jq .tagName)
+          gh release view "$tag" --json body --jq .body > notes.md
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && ! python3 .github/scripts/virustotal.py notes.md --check; then
+            echo "Nothing to scan again"
+            exit 0
+          fi
+          gh release download "$tag" --pattern "Barograph.*" --dir dist
+          cp notes.md old.md
+          python3 .github/scripts/virustotal.py notes.md dist/*
+          cmp -s notes.md old.md || gh release edit "$tag" --notes-file notes.md
