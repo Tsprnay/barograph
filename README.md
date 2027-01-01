@@ -54,6 +54,14 @@ The [Mac version](#on-a-mac) is new and does a little less.
 
 If you move the exe later, run it once from its new place.
 
+Or install it with winget and start it with `barograph`:
+
+```
+winget install Tsprnay.Barograph
+```
+
+New versions reach winget a little later than the releases page.
+
 The exe is not code-signed, so Windows may show a SmartScreen warning on first start.
 
 ## Use
