@@ -28,5 +28,8 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/Barograph.icns"
 
 # Without a certificate, but Apple silicon starts nothing that is not signed at all.
 codesign --force --sign - "$app"
-ln -s /Applications "$image/Applications"
-hdiutil create -volname Barograph -srcfolder "$image" -format UDZO -ov dist/Barograph.dmg
+
+python3 -m venv target/venv
+target/venv/bin/pip install --quiet dmgbuild==2.0.0
+rm -f dist/Barograph.dmg
+target/venv/bin/dmgbuild -s mac/dmg.py Barograph dist/Barograph.dmg
