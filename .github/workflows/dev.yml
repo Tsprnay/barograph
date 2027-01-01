@@ -87,6 +87,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          (cd dist && sha256sum -b Barograph.* > SHA256SUMS.txt)
           gh release create "v$VERSION" dist/* --prerelease --target "$GITHUB_SHA" \
             --title "Test build $VERSION" \
             --notes "Built from dev, commit $GITHUB_SHA. May be unstable."
