@@ -1,16 +1,12 @@
-//! User settings, stored under HKCU\Software\Barograph.
+//! User settings, stored under HKCU\Software\Barograph or in the defaults of macOS.
 
 use crate::drives;
 use crate::lang::{t, tr};
-use crate::util::wide;
+use crate::render::Kind;
+use crate::store;
 use std::collections::HashMap;
-use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
 
-const KEY: &str = r"Software\Barograph";
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Barograph";
-
+pub const KEY: &str = r"Software\Barograph";
 /// One tile on the strip. The order here is the order on the taskbar.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Metric {
@@ -80,6 +76,25 @@ impl Metric {
         };
         text.to_string()
     }
+}
+
+pub const INTERVALS: [u32; 3] = [500, 1000, 2000];
+pub const HISTORIES: [u32; 3] = [30, 60, 120];
+
+/// The choices for the network, in the order of the menu.
+pub fn network_choices() -> [(u32, usize); 5] {
+    let (receive, send) = (Metric::Download.bit(), Metric::Upload.bit());
+    [
+        (0, t::NETWORK_OFF),
+        (Metric::Network.bit(), t::ONE_GRAPH),
+        (receive | send, t::TWO_GRAPHS),
+        (receive, t::RECEIVE_ONLY),
+        (send, t::SEND_ONLY),
+    ]
+}
+
+pub fn network_bits() -> u32 {
+    Metric::Network.bit() | Metric::Download.bit() | Metric::Upload.bit()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,10 +175,10 @@ impl Default for Settings {
             metrics: Metric::Cpu.bit() | Metric::Memory.bit() | Metric::Network.bit(),
             drives: 0,
             display: Display::GraphAndValue,
-            graph_size: 1,
+            graph_size: if cfg!(target_os = "macos") { 0 } else { 1 },
             interval_ms: 1000,
             history: 60,
-            style: crate::render::Kind::Soft as u32,
+            style: if cfg!(target_os = "macos") { Kind::Mac } else { Kind::Soft } as u32,
             colored: true,
             plate: false,
             bits: false,
@@ -185,37 +200,15 @@ fn language() -> String {
 }
 
 fn get_text(name: &str) -> Option<String> {
-    let (key, name) = (wide(KEY), wide(name));
-    let mut buf = [0u16; 64];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-        )
-    };
-    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    (r == 0).then(|| String::from_utf16_lossy(&buf[..len]))
-}
-
-fn set_text(name: &str, v: &str) {
-    let (key, name, v) = (wide(KEY), wide(name), wide(v));
-    unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
-    }
+    store::get_text(KEY, name)
 }
 
 fn get(name: &str) -> Option<u32> {
-    get_in(KEY, name)
+    store::get(KEY, name)
 }
 
 fn set(name: &str, v: u32) {
-    set_in(KEY, name, v);
+    store::set(KEY, name, v);
 }
 
 /// Monitor ids contain backslashes, which would split the key.
@@ -223,45 +216,12 @@ fn monitor_key(id: &str) -> String {
     format!(r"{KEY}\Monitors\{}", id.replace('\\', "|"))
 }
 
+#[cfg(windows)]
 fn load_monitor(id: &str) -> MonitorSettings {
     let key = monitor_key(id);
     MonitorSettings {
-        hidden: get_in(&key, "Hidden").unwrap_or(0) != 0,
-        order: get_in(&key, "Order").unwrap_or(0).min(50),
-    }
-}
-
-fn get_in(key: &str, name: &str) -> Option<u32> {
-    let key = wide(key);
-    let name = wide(name);
-    let mut data = 0u32;
-    let mut size = 4u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            &mut data as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    (r == 0).then_some(data)
-}
-
-fn set_in(key: &str, name: &str, v: u32) {
-    let key = wide(key);
-    let name = wide(name);
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            REG_DWORD,
-            &v as *const u32 as *const _,
-            4,
-        );
+        hidden: store::get(&key, "Hidden").unwrap_or(0) != 0,
+        order: store::get(&key, "Order").unwrap_or(0).min(50),
     }
 }
 
@@ -276,7 +236,7 @@ impl Settings {
             graph_size: get("GraphSize").unwrap_or(d.graph_size).min(2),
             interval_ms: get("IntervalMs").unwrap_or(d.interval_ms).clamp(250, 10_000),
             history: get("History").unwrap_or(d.history).clamp(10, 300),
-            style: get("Style").unwrap_or(d.style).min(3),
+            style: get("Style").unwrap_or(d.style).min(Kind::ALL.len() as u32 - 1),
             colored: b("Colored", d.colored),
             plate: b("Plate", d.plate),
             bits: b("Bits", d.bits),
@@ -301,20 +261,22 @@ impl Settings {
         set("Colored", self.colored as u32);
         set("Plate", self.plate as u32);
         set("Bits", self.bits as u32);
-        set_text("Language", &self.language);
+        store::set_text(KEY, "Language", &self.language);
         set("Updates", self.updates as u32);
         for (id, m) in &self.monitors {
             let key = monitor_key(id);
-            set_in(&key, "Hidden", m.hidden as u32);
-            set_in(&key, "Order", m.order);
+            store::set(&key, "Hidden", m.hidden as u32);
+            store::set(&key, "Order", m.order);
         }
     }
 
+    #[cfg(windows)]
     pub fn monitor(&self, id: &str) -> MonitorSettings {
         self.monitors.get(id).copied().unwrap_or_else(|| load_monitor(id))
     }
 
     /// Changes a monitor's settings in memory; `save` writes them.
+    #[cfg(windows)]
     pub fn monitor_mut(&mut self, id: &str) -> &mut MonitorSettings {
         self.monitors.entry(id.to_string()).or_insert_with(|| load_monitor(id))
     }
@@ -358,117 +320,9 @@ pub fn updates() -> Updates {
 }
 
 /// Whether the taskbar uses the light theme (dark text).
+#[cfg(windows)]
 pub fn taskbar_is_light() -> bool {
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let name = wide("SystemUsesLightTheme");
-    let mut data = 0u32;
-    let mut size = 4u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            &mut data as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    r == 0 && data != 0
-}
-
-pub fn autostart_enabled() -> bool {
-    let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    r == 0
-}
-
-fn autostart_command() -> String {
-    format!("\"{}\" {}", my_path(), crate::updater::ARG_STARTUP)
-}
-
-fn my_path() -> String {
-    crate::package::lasting_path(&crate::util::exe_path())
-}
-
-/// Runs at every start. The first one asks whether to start with Windows; later ones only
-/// repair an entry that no longer works.
-pub fn prepare_autostart() {
-    let first_run = get("Metrics").is_none();
-    if first_run {
-        Settings::load().save();
-    }
-    match autostart_entry() {
-        Some(e) if needs_repair(&e, &my_path(), |p| std::path::Path::new(p).exists()) => set_autostart(true),
-        None if first_run => ask_autostart(),
-        _ => {}
-    }
-}
-
-/// On its own thread, so the graphs are already there behind the question.
-fn ask_autostart() {
-    std::thread::spawn(|| {
-        if crate::updater::message(tr(t::ASK_AUTOSTART), MB_ICONQUESTION | MB_YESNO) == IDYES {
-            set_autostart(true);
-        }
-    });
-}
-
-/// True if the entry starts an exe that was moved away, or starts `me` without the
-/// argument that tells a start with Windows (version 0.1 wrote it so).
-fn needs_repair(entry: &str, me: &str, exists: impl Fn(&str) -> bool) -> bool {
-    let Some((path, args)) = entry.strip_prefix('"').and_then(|e| e.split_once('"')) else { return false };
-    if path.eq_ignore_ascii_case(me) { !args.contains(crate::updater::ARG_STARTUP) } else { !exists(path) }
-}
-
-fn autostart_entry() -> Option<String> {
-    let (key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
-    let mut buf = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-        )
-    };
-    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    (r == 0).then(|| String::from_utf16_lossy(&buf[..len]))
-}
-
-pub fn set_autostart(on: bool) {
-    let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
-    unsafe {
-        if on {
-            let cmd = wide(&autostart_command());
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                cmd.as_ptr() as *const _,
-                (cmd.len() * 2) as u32,
-            );
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
-        }
-    }
+    store::get(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").is_some_and(|v| v != 0)
 }
 
 #[cfg(test)]
@@ -483,17 +337,5 @@ mod tests {
         assert_eq!(s.enabled(), [Metric::Cpu, Metric::Drive(2)]);
         assert_eq!(s.counters(), Metric::Cpu.bit() | Metric::Drive(0).bit());
         assert_eq!(Metric::Drive(2).caption(), "C:");
-    }
-
-    #[test]
-    fn autostart_repair() {
-        let me = r"C:\Apps\Barograph.exe";
-        let repair = |entry: &str| needs_repair(entry, me, |p| p == r"D:\Other\Barograph.exe");
-        assert!(!repair(r#""C:\Apps\Barograph.exe" --startup"#));
-        assert!(repair(r#""C:\Apps\Barograph.exe""#));
-        // Moved here from the downloads folder.
-        assert!(repair(r#""C:\Downloads\Barograph.exe" --startup"#));
-        // Another copy that is still there keeps its entry.
-        assert!(!repair(r#""D:\Other\Barograph.exe" --startup"#));
     }
 }

@@ -1,15 +1,11 @@
-//! Software rendering into a premultiplied BGRA buffer, pushed to the screen with
-//! UpdateLayeredWindow. GDI is only used to rasterise text into coverage masks
-//! (GDI itself does not write alpha).
-
-use std::collections::HashMap;
-use std::rc::Rc;
+//! Software rendering into a premultiplied BGRA buffer. Showing it and rasterising text
+//! are up to the system: gdi.rs and mac/text.rs.
 
 use crate::lang::{t, tr};
-use crate::util::wide;
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+#[cfg(windows)]
+pub use crate::gdi::Text;
+#[cfg(target_os = "macos")]
+pub use crate::mac::text::Text;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -56,15 +52,9 @@ impl Canvas {
 
     /// Antialiased rounded rectangle.
     pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: Rgb, a: f32) {
-        let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         for yy in y.max(0)..(y + h).min(self.h) {
             for xx in x.max(0)..(x + w).min(self.w) {
-                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
-                let cx = px.clamp(x0 + r, x1 - r);
-                let cy = py.clamp(y0 + r, y1 - r);
-                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                let cov = (r - d + 0.5).clamp(0.0, 1.0);
-                self.blend(xx, yy, c, a * cov);
+                self.blend(xx, yy, c, a * round_coverage((x, y, w, h), r, xx, yy));
             }
         }
     }
@@ -118,45 +108,14 @@ impl Canvas {
         self.draw_mask(x - 1, y - 1, &dm, halo, 0.75);
         self.draw_mask(x, y, m, c, 1.0);
     }
+}
 
-    /// Present to a layered window (its size becomes the canvas size).
-    pub fn present(&self, hwnd: HWND) -> bool {
-        unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.w,
-                biHeight: -self.h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            let mut ok = false;
-            if !bmp.is_null() && !bits.is_null() {
-                std::ptr::copy_nonoverlapping(self.px.as_ptr(), bits as *mut u32, self.px.len());
-                let old = SelectObject(mem, bmp);
-                let size = SIZE { cx: self.w, cy: self.h };
-                let src = POINT { x: 0, y: 0 };
-                let bf = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                ok = UpdateLayeredWindow(hwnd, screen, std::ptr::null(), &size, mem, &src, 0, &bf, ULW_ALPHA) != 0;
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-            }
-            DeleteDC(mem);
-            ReleaseDC(std::ptr::null_mut(), screen);
-            ok
-        }
-    }
+/// How much of a pixel a rounded rectangle covers.
+fn round_coverage((x, y, w, h): (i32, i32, i32, i32), r: f32, px: i32, py: i32) -> f32 {
+    let (px, py) = (px as f32 + 0.5, py as f32 + 0.5);
+    let cx = px.clamp(x as f32 + r, (x + w) as f32 - r);
+    let cy = py.clamp(y as f32 + r, (y + h) as f32 - r);
+    (r - (px - cx).hypot(py - cy) + 0.5).clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------- text
@@ -171,143 +130,6 @@ pub struct Mask {
 pub struct FontKey {
     pub px: i32,
     pub bold: bool,
-}
-
-/// Fonts cached by pixel size; created against the strip's DPI by the caller.
-pub struct Text {
-    fonts: HashMap<FontKey, HFONT>,
-    /// Rasterised texts: captions and most values come back again and again.
-    masks: HashMap<(FontKey, String), Rc<Mask>>,
-    dc: HDC,
-}
-
-const MAX_MASKS: usize = 128;
-
-impl Text {
-    pub fn new() -> Text {
-        Text { fonts: HashMap::new(), masks: HashMap::new(), dc: unsafe { CreateCompatibleDC(std::ptr::null_mut()) } }
-    }
-
-    fn font(&mut self, k: FontKey) -> HFONT {
-        if let Some(f) = self.fonts.get(&k) {
-            return *f;
-        }
-        let make = |face: &str| unsafe {
-            let face = wide(face);
-            CreateFontW(
-                -k.px,
-                0,
-                0,
-                0,
-                if k.bold { 600 } else { 400 },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                0,
-                face.as_ptr(),
-            )
-        };
-        // Segoe UI Variable is Windows 11's UI font; GDI silently substitutes a
-        // missing face, so check what we actually got.
-        let mut f = make("Segoe UI Variable Text");
-        unsafe {
-            let old = SelectObject(self.dc, f);
-            let mut name = [0u16; 64];
-            let n = GetTextFaceW(self.dc, name.len() as i32, name.as_mut_ptr());
-            SelectObject(self.dc, old);
-            if !String::from_utf16_lossy(&name[..n.max(0) as usize]).starts_with("Segoe UI Variable") {
-                DeleteObject(f);
-                f = make("Segoe UI");
-            }
-        }
-        self.fonts.insert(k, f);
-        f
-    }
-
-    pub fn measure(&mut self, s: &str, k: FontKey) -> (i32, i32) {
-        let f = self.font(k);
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        unsafe {
-            let old = SelectObject(self.dc, f);
-            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut sz);
-            SelectObject(self.dc, old);
-        }
-        (sz.cx, sz.cy)
-    }
-
-    /// Coverage mask of the text; its height is the font's line height.
-    pub fn mask(&mut self, s: &str, k: FontKey) -> Rc<Mask> {
-        let key = (k, s.to_string());
-        if let Some(m) = self.masks.get(&key) {
-            return m.clone();
-        }
-        if self.masks.len() >= MAX_MASKS {
-            self.masks.clear();
-        }
-        let m = Rc::new(self.rasterise(s, k));
-        self.masks.insert(key, m.clone());
-        m
-    }
-
-    fn rasterise(&mut self, s: &str, k: FontKey) -> Mask {
-        let (w, h) = self.measure(s, k);
-        let (w, h) = (w.max(1) + 2, h.max(1));
-        let f = self.font(k);
-        let txt: Vec<u16> = s.encode_utf16().collect();
-        let mut data = vec![0u8; (w * h) as usize];
-        unsafe {
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(self.dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            if bmp.is_null() || bits.is_null() {
-                return Mask { w, h, data };
-            }
-            let oldb = SelectObject(self.dc, bmp);
-            let oldf = SelectObject(self.dc, f);
-            SetBkMode(self.dc, TRANSPARENT as _);
-            SetTextColor(self.dc, 0x00FF_FFFF);
-            TextOutW(self.dc, 1, 0, txt.as_ptr(), txt.len() as i32);
-            GdiFlush();
-            let src = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
-            for (d, s) in data.iter_mut().zip(src) {
-                let v = ((s >> 8) & 0xFF) as f32 / 255.0;
-                // Slight gamma lift: grey-scale AA text looks thin on a transparent strip.
-                *d = (v.powf(0.85) * 255.0).round() as u8;
-            }
-            SelectObject(self.dc, oldf);
-            SelectObject(self.dc, oldb);
-            DeleteObject(bmp);
-        }
-        Mask { w, h, data }
-    }
-
-    pub fn clear(&mut self) {
-        self.masks.clear();
-        for (_, f) in self.fonts.drain() {
-            unsafe { DeleteObject(f) };
-        }
-    }
-}
-
-impl Drop for Text {
-    fn drop(&mut self) {
-        self.clear();
-        unsafe { DeleteDC(self.dc) };
-    }
 }
 
 // ---------------------------------------------------------------- graphs
@@ -337,10 +159,14 @@ pub enum Kind {
     Bars = 2,
     /// Task Manager: frame, grid, tinted background and a flat fill.
     Classic = 3,
+    /// macOS: a smooth curve on a rounded tinted plate.
+    Mac = 4,
+    /// Upright capsules that fill up.
+    Capsules = 5,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Line, Kind::Soft, Kind::Bars, Kind::Classic];
+    pub const ALL: [Kind; 6] = [Kind::Line, Kind::Soft, Kind::Bars, Kind::Classic, Kind::Mac, Kind::Capsules];
 
     pub fn from_u32(v: u32) -> Kind {
         Kind::ALL.get(v as usize).copied().unwrap_or(Kind::Line)
@@ -352,6 +178,8 @@ impl Kind {
             Kind::Soft => tr(t::STYLE_SOFT),
             Kind::Bars => tr(t::STYLE_BARS),
             Kind::Classic => tr(t::STYLE_CLASSIC),
+            Kind::Mac => tr(t::STYLE_MAC),
+            Kind::Capsules => tr(t::STYLE_CAPSULES),
         }
     }
 }
@@ -362,6 +190,10 @@ pub struct GraphStyle {
     /// Px(1) on this DPI, used for line width, dash length and grid spacing.
     pub unit: f32,
 }
+
+/// Width of a line. The graphs in the menu bar of macOS are so small that peaks would run
+/// together with a wider one.
+const LINE: f32 = if cfg!(target_os = "macos") { 1.0 } else { 1.5 };
 
 /// Draws a graph. The newest value sits at the right edge and `points` values span
 /// the full width. `scroll` (sample counter) moves the Classic grid with the data.
@@ -375,6 +207,11 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         c.fill(x, y, w, h, col, 0.07);
     }
     let (ix, iy, iw, ih) = if classic { (x + 1, y + 1, w - 2, h - 2) } else { (x, y, w, h) };
+    let mac = st.kind == Kind::Mac;
+    let radius = (h as f32 * 0.25).min(8.0 * st.unit);
+    if mac {
+        c.round_rect(x, y, w, h, radius, col, 0.15);
+    }
     let points = points.max(2);
     let step = iw as f32 / (points - 1) as f32; // px per sample
 
@@ -394,9 +231,23 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         }
     }
 
+    if st.kind == Kind::Capsules {
+        // Two series share the height and grow away from the middle.
+        let half = if series.len() > 1 { (ih - (1.5 * st.unit).round().max(1.0) as i32) / 2 } else { ih };
+        for (i, s) in series.iter().enumerate() {
+            let top = if i == 0 { iy } else { iy + ih - half };
+            capsules(c, (ix, top, iw, half), s.values, step, i > 0, st);
+        }
+        return;
+    }
+
     // Half the line width, plus a little for antialiasing.
-    let half = if classic { 0.6 } else { (0.75 * st.unit).max(0.7) };
-    let yof = |val: f32| iy as f32 + ih as f32 - val.clamp(0.0, 1.0) * (ih as f32 - 2.0 * half) - half;
+    let half = if classic { 0.6 } else { (LINE / 2.0 * st.unit).max(0.6) };
+    // The plate keeps the curve off its rounded edges.
+    let edge = if mac { half + 1.5 * st.unit } else { half };
+    let yof = |val: f32| iy as f32 + ih as f32 - val.clamp(0.0, 1.0) * (ih as f32 - 2.0 * edge) - edge;
+
+    let inside = |px: i32, py: i32| if mac { round_coverage((x, y, w, h), radius, px, py) } else { 1.0 };
 
     for s in series {
         let v = s.values;
@@ -438,14 +289,22 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         if n < 2 {
             continue;
         }
+        // Where samples are denser than the line is wide, it follows their mean.
+        let calm = mac || (cfg!(target_os = "macos") && !classic);
+        let v = &averaged(v, if calm { (2.5 * st.unit / step).round() as usize } else { 0 });
         let right = (ix + iw) as f32;
         // Points sit on pixel centres, so flat stretches stay one crisp pixel row.
-        let pts: Vec<(f32, f32)> = (0..n)
-            .map(|j| ((right - (n - 1 - j) as f32 * step - 1.0).round() + 0.5, (yof(v[j]) - 0.5).round() + 0.5))
-            .collect();
+        let (pts, per_sample) = if mac {
+            let pts: Vec<_> = (0..n).map(|j| (right - (n - 1 - j) as f32 * step - 0.5, yof(v[j]))).collect();
+            let parts = (step / 2.0).ceil().max(1.0) as usize;
+            (smooth(&pts, parts), parts)
+        } else {
+            let at = |j: usize| ((right - (n - 1 - j) as f32 * step - 1.0).round() + 0.5, (yof(v[j]) - 0.5).round() + 0.5);
+            ((0..n).map(at).collect(), 1)
+        };
         let first = pts.iter().rposition(|p| p.0 <= ix as f32).unwrap_or(0);
 
-        if s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic) {
+        if s.line == Line::Solid && matches!(st.kind, Kind::Soft | Kind::Classic | Kind::Mac) {
             // Mean height of the line over each column, so no sample is skipped.
             let mut area = vec![(0f32, 0f32); iw as usize];
             for w in pts[first..].windows(2) {
@@ -475,7 +334,7 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
                     } else {
                         // Fades from the line down to nothing.
                         let t = ((ry as f32 + 0.5 - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
-                        0.32 * (1.0 - t)
+                        if mac { 0.5 * (1.0 - t) * inside(ix + cx as i32, ry) } else { 0.32 * (1.0 - t) }
                     };
                     c.blend(ix + cx as i32, ry, col, a * cov * width);
                 }
@@ -488,8 +347,9 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         let block = ((4.0 * dash_period / step).ceil() as i64).max(1);
         let mut cov = vec![0f32; (iw * ih) as usize];
         let mut along = 0f32;
-        for j in first..n - 1 {
-            if (scroll as i64 - (n - 1 - j) as i64).rem_euclid(block) == 0 {
+        for j in first..pts.len() - 1 {
+            let age = (n - 1) as i64 - (j / per_sample) as i64;
+            if j % per_sample == 0 && (scroll as i64 - age).rem_euclid(block) == 0 {
                 along = 0.0;
             }
             let ((x0, y0), (x1, y1)) = (pts[j], pts[j + 1]);
@@ -517,7 +377,8 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         }
         for (k, &a) in cov.iter().enumerate() {
             if a > 0.0 {
-                c.blend(ix + k as i32 % iw, iy + k as i32 / iw, col, a);
+                let (px, py) = (ix + k as i32 % iw, iy + k as i32 / iw);
+                c.blend(px, py, col, a * inside(px, py));
             }
         }
     }
@@ -528,6 +389,63 @@ pub fn graph(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[Series], 
         c.fill(x, y + 1, 1, h - 2, col, 1.0);
         c.fill(x + w - 1, y + 1, 1, h - 2, col, 1.0);
     }
+}
+
+/// Each capsule shows the peak of the samples it covers, the newest at the right edge.
+/// `down`: they fill from the top.
+fn capsules(c: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32), v: &[f32], step: f32, down: bool, st: &GraphStyle) {
+    let wide = (3.0 * st.unit).round().max(2.0) as i32;
+    let gap = (1.5 * st.unit).round().max(1.0) as i32;
+    let count = (w + gap) / (wide + gap);
+    let samples = (wide + gap) as f32 / step;
+    for k in 0..count {
+        let left = x + w - wide - k * (wide + gap);
+        let from = (k as f32 * samples).floor() as usize;
+        let to = (((k + 1) as f32 * samples).ceil() as usize).max(from + 1);
+        let peak = v.iter().rev().skip(from).take(to - from).fold(0f32, |m, x| m.max(*x));
+        let level = peak.clamp(0.0, 1.0) * h as f32;
+        for py in y..y + h {
+            let from_start = if down { py - y } else { y + h - 1 - py };
+            let full = (level - from_start as f32).clamp(0.0, 1.0);
+            for px in left..left + wide {
+                c.blend(px, py, st.color, (0.2 + 0.75 * full) * round_coverage((left, y, wide, h), wide as f32 / 2.0, px, py));
+            }
+        }
+    }
+}
+
+/// Mean of `n` neighbours around each value.
+fn averaged(v: &[f32], n: usize) -> Vec<f32> {
+    let side = n / 2;
+    let mean = |i: usize| {
+        let near = &v[i.saturating_sub(side)..(i + side + 1).min(v.len())];
+        near.iter().sum::<f32>() / near.len() as f32
+    };
+    (0..v.len()).map(mean).collect()
+}
+
+/// A curve through evenly spaced points, in `parts` pieces from point to point. It never
+/// goes above or below its neighbours (monotone cubic interpolation).
+fn smooth(pts: &[(f32, f32)], parts: usize) -> Vec<(f32, f32)> {
+    let rise = |i: usize| pts[i + 1].1 - pts[i].1;
+    let slope = |i: usize| {
+        if i == 0 || i == pts.len() - 1 {
+            return 0.0;
+        }
+        let (a, b) = (rise(i - 1), rise(i));
+        if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+    };
+    let mut out = vec![pts[0]];
+    for i in 0..pts.len() - 1 {
+        let ((x0, y0), (x1, y1), m0, m1) = (pts[i], pts[i + 1], slope(i), slope(i + 1));
+        for k in 1..=parts {
+            let t = k as f32 / parts as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * m0 + (3.0 * t2 - 2.0 * t3) * y1 + (t3 - t2) * m1;
+            out.push((x0 + (x1 - x0) * t, y));
+        }
+    }
+    out
 }
 
 /// Rounds up to 1, 2 or 5 times a power of ten.
@@ -542,4 +460,21 @@ pub fn nice_ceiling(v: f64) -> f64 {
         }
     }
     10.0 * p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_stay_between_their_points() {
+        let pts = [(0.0, 5.0), (4.0, 5.0), (8.0, 0.0), (12.0, 9.0), (16.0, 10.0)];
+        let curve = smooth(&pts, 4);
+        assert_eq!(curve.len(), 17);
+        for (i, w) in pts.windows(2).enumerate() {
+            assert_eq!(curve[i * 4], w[0]);
+            let (low, high) = (w[0].1.min(w[1].1), w[0].1.max(w[1].1));
+            assert!(curve[i * 4..=i * 4 + 4].iter().all(|p| p.1 >= low - 1e-4 && p.1 <= high + 1e-4));
+        }
+    }
 }

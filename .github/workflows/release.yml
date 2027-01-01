@@ -11,17 +11,20 @@ permissions:
 concurrency:
   group: release
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  release:
-    runs-on: windows-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Version
         id: version
-        shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "version=$version" | tee -a "$GITHUB_OUTPUT"
@@ -31,14 +34,38 @@ jobs:
             echo "new=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: ./.github/actions/build
-        if: steps.version.outputs.new == 'true'
+  macos:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+        run: sh mac/build.sh
+
+      - uses: actions/upload-artifact@v7
         with:
-          version: ${{ steps.version.outputs.version }}
+          name: macos
+          path: dist/
+
+  release:
+    needs: [version, macos]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/build
+        with:
+          version: ${{ needs.version.outputs.version }}
 
       - name: VirusTotal
         id: virustotal
-        if: steps.version.outputs.new == 'true'
         shell: bash
         env:
           VT_API_KEY: ${{ secrets.VT_API_KEY }}
@@ -55,11 +82,15 @@ jobs:
             echo "::warning::Upload to VirusTotal failed, the release has no link"
           fi
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: dist
+
       - name: Publish
-        if: steps.version.outputs.new == 'true'
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           SCAN: ${{ steps.virustotal.outputs.link }}
         run: |
           notes=()
@@ -70,11 +101,10 @@ jobs:
             --title "Barograph $VERSION" --generate-notes "${notes[@]}"
 
       - name: winget
-        if: steps.version.outputs.new == 'true'
         continue-on-error: true
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           if (-not $env:WINGET_TOKEN) {

@@ -1,10 +1,13 @@
 use crate::lang::{t, tr};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 
+#[cfg(windows)]
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 pub fn exe_path() -> String {
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
@@ -45,4 +48,16 @@ pub fn memory(bytes: u64) -> String {
 
 pub fn gb(bytes: u64) -> String {
     format!("{:.1} {}", bytes as f64 / (1u64 << 30) as f64, tr(t::GB))
+}
+
+/// An amount of traffic.
+pub fn bytes(b: u64) -> String {
+    let v = b as f64;
+    if v >= 1e9 {
+        format!("{:.2} {}", v / 1e9, tr(t::GB))
+    } else if v >= 1e6 {
+        format!("{:.1} {}", v / 1e6, tr(t::MB))
+    } else {
+        format!("{:.0} {}", v / 1e3, tr(t::KB))
+    }
 }

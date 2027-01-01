@@ -6,18 +6,21 @@
 [![Downloads](https://img.shields.io/github/downloads/Tsprnay/barograph/total?label=downloads&color=2b6cb0)](https://github.com/Tsprnay/barograph/releases)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/barograph/)
 
-CPU, memory, disk, network and GPU graphs right on the Windows taskbar.
+CPU, memory, disk, network and GPU graphs right on the Windows taskbar, or in the menu bar
+of a Mac.
 
 ![Graphs on the taskbar](docs/images/strip.png)
 
 For 64-bit Windows 11. One small exe, no installer and no runtime to install. The graphs sit inside
 the taskbar itself and make room for your app buttons and other taskbar widgets.
 
+The [Mac version](#on-a-mac) is new and does a little less.
+
 ## Features
 
 - **Pick your graphs**: CPU, memory, disk, network and GPU, in any combination. Each disk
   can have a graph of its own, and receive and send can share one graph or have two.
-- **Four styles**, in color or monochrome:
+- **Six styles**, in color or monochrome:
 
   ![Styles](docs/images/styles.png)
 
@@ -26,7 +29,8 @@ the taskbar itself and make room for your app buttons and other taskbar widgets.
   ![Views](docs/images/views.png)
 
 - **Details on hover**: a larger graph with exact numbers, and for CPU, memory and GPU the
-  five apps that use the most.
+  five apps that use the most. What is behind the card shines through (Windows 11 22H2 or
+  later).
 
   ![Hover card](docs/images/card.png)
 
@@ -62,6 +66,22 @@ The exe is not code-signed, so Windows may show a SmartScreen warning on first s
 | Click | Opens Task Manager |
 | Drag | Moves the graphs along the taskbar, except next to protocol widgets |
 | Hover | Shows details |
+
+## On a Mac
+
+For macOS 12 or later, on Apple silicon and Intel. Download `Barograph.dmg` from the
+[latest release](../../releases/latest), open it and drag Barograph to Applications.
+
+The app is not signed with an Apple certificate, so macOS blocks the first start. Allow it
+in **System Settings → Privacy & Security → Open Anyway**.
+
+Click the graphs for the menu, hover for details. Differences from Windows:
+
+- The disk graph shows how much is read and written, and there is none per disk.
+- The apps that use the most are listed for CPU and memory, and only your own.
+- It does not update itself. To update, replace the app with the new one.
+
+To uninstall, untick **Open at login**, quit Barograph and move it to the Trash.
 
 ## Light on resources
 
@@ -102,7 +122,8 @@ You need [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain.
 cargo build --release
 ```
 
-The exe is `target/release/barograph.exe`. Builds made this way do not update themselves.
+The exe is `target/release/barograph.exe`. On a Mac, `sh mac/build.sh` makes
+`dist/Barograph.dmg`. Builds made this way do not update themselves.
 Settings are stored in the registry under `HKCU\Software\Barograph`.
 
 ## Uninstall

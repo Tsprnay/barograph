@@ -1,12 +1,19 @@
-//! Which drive letters are on which physical disk, for the menu.
+//! Drive letters of Windows, and which are on which physical disk, for the menu.
 
+#[cfg(windows)]
 use crate::util::wide;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::DeviceIoControl;
+#[cfg(windows)]
 use windows_sys::Win32::System::Ioctl::{IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER};
 
+#[cfg(windows)]
 const REMOVABLE: u32 = 2;
+#[cfg(windows)]
 const FIXED: u32 = 3;
 
 /// "C:" for 2.
@@ -20,6 +27,7 @@ pub fn letters(mask: u32) -> impl Iterator<Item = u8> {
 }
 
 /// The letters of each physical disk that has any, in the order of the first letter.
+#[cfg(windows)]
 pub fn list() -> Vec<u32> {
     let mut disks: Vec<(u32, u32)> = Vec::new();
     for l in letters(unsafe { GetLogicalDrives() }) {
@@ -32,6 +40,7 @@ pub fn list() -> Vec<u32> {
     disks.into_iter().map(|d| d.1).collect()
 }
 
+#[cfg(windows)]
 fn disk_number(letter: u8) -> Option<u32> {
     let name = name(letter);
     unsafe {

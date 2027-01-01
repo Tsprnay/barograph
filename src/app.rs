@@ -6,21 +6,22 @@
 //! Taskbar Widgets protocol share the taskbar by its layout instead (see protocol.rs).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::apps;
+use crate::gdi;
+use crate::autostart;
 use crate::drives;
 use crate::explorer::{Clock, Locator};
 use crate::lang::{self, fill, t, tr};
-use crate::metrics::{Data, Drive, Sample, Sampler};
+use crate::metrics::Sampler;
 use crate::monitors::{self, Monitor};
 use crate::placement::{self, Fit, Settle, Slot, Span};
 use crate::protocol::{Protocol, Spot};
-use crate::render::{self, Canvas, FontKey, GraphStyle, Kind, Line, Rgb, Series, Text};
-use crate::settings::{self, Display, Metric, Settings, Updates};
+use crate::render::{Canvas, Kind, Rgb, Text};
+use crate::settings::{self, Display, HISTORIES, INTERVALS, Metric, Settings, Updates, network_bits, network_choices};
 use crate::{package, updater};
-use crate::util::{self, wide};
+use crate::util::wide;
+use crate::view::{self, Rect, Tile, View, Widths, bg, fg, lists_apps, px};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -56,8 +57,8 @@ const CMD_SIZE: u32 = 210;
 const CMD_INTERVAL: u32 = 220;
 const CMD_HISTORY: u32 = 230;
 const CMD_STYLE: u32 = 240;
-const CMD_COLORED: u32 = 245;
-const CMD_PLATE: u32 = 246;
+const CMD_COLORED: u32 = 248;
+const CMD_PLATE: u32 = 249;
 const CMD_BYTES: u32 = 250;
 const CMD_BITS: u32 = 251;
 const CMD_ALL_MONITORS: u32 = 260;
@@ -70,28 +71,6 @@ const CMD_CHECK_UPDATES: u32 = 295;
 const CMD_MONITOR: u32 = 300;
 const CMD_LANGUAGE: u32 = 1000;
 
-const INTERVALS: [u32; 3] = [500, 1000, 2000];
-const HISTORIES: [u32; 3] = [30, 60, 120];
-
-/// The choices for the network, in the order of the menu.
-fn network_choices() -> [(u32, usize); 5] {
-    let (receive, send) = (Metric::Download.bit(), Metric::Upload.bit());
-    [
-        (0, t::NETWORK_OFF),
-        (Metric::Network.bit(), t::ONE_GRAPH),
-        (receive | send, t::TWO_GRAPHS),
-        (receive, t::RECEIVE_ONLY),
-        (send, t::SEND_ONLY),
-    ]
-}
-
-fn network_bits() -> u32 {
-    Metric::Network.bit() | Metric::Download.bit() | Metric::Upload.bit()
-}
-
-/// Network graphs never scale below this, so idle chatter stays a flat line.
-const NET_FLOOR: f64 = 50_000.0;
-
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
@@ -100,30 +79,6 @@ thread_local! {
 /// (SetWindowPos, DestroyWindow, menu loops); a re-entrant call just skips.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
-}
-
-#[derive(Clone, Copy, Default)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl Rect {
-    fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Tile {
-    metric: Metric,
-    rect: Rect,
-    graph: Option<Rect>,
-    /// Text column left edge (GraphAndValue / ValueOnly).
-    text_x: i32,
-    overlay: bool,
 }
 
 struct Strip {
@@ -159,10 +114,6 @@ impl Strip {
     }
 }
 
-fn px(v: i32, dpi: u32) -> i32 {
-    (v as i64 * dpi as i64 / 96) as i32
-}
-
 /// Logical pixels for a room at least `physical` wide. The protocol rounds each edge of
 /// a room on its own, which can take a pixel off, hence the one extra.
 fn logical(physical: i32, dpi: u32) -> u32 {
@@ -190,6 +141,8 @@ struct Hover {
 pub struct App {
     host: HWND,
     card: HWND,
+    /// The card is a glass window, not a layered one.
+    glass: bool,
     card_visible: bool,
     settings: Settings,
     sampler: Sampler,
@@ -198,117 +151,13 @@ pub struct App {
     locator: Locator,
     protocol: Protocol,
     text: Text,
-    /// Widths of the widest texts by metric, DPI, units and whether on the graph.
-    widths: HashMap<(Metric, u32, bool, bool), i32>,
+    widths: Widths,
     reconciled: Instant,
     light: bool,
     hover: Option<Hover>,
     drag: Option<Drag>,
     msg_taskbar_created: u32,
     msg_shell_hook: u32,
-}
-
-/// Snapshot of the data a paint needs, copied out of the sampler's lock.
-struct View {
-    s: Vec<Sample>,
-    total_rx: u64,
-    total_tx: u64,
-    ticks: u64,
-}
-
-impl View {
-    fn take(d: &Data, n: usize) -> View {
-        let skip = d.samples.len().saturating_sub(n);
-        View { s: d.samples.iter().skip(skip).cloned().collect(), total_rx: d.total_rx, total_tx: d.total_tx, ticks: d.ticks }
-    }
-    fn last(&self) -> Sample {
-        self.s.last().cloned().unwrap_or_default()
-    }
-}
-
-/// What a tile shows: normalised series, value text, and the scale for rates.
-struct TileData {
-    series: Vec<(Vec<f32>, Line)>,
-    /// Value lines. One for most metrics; network has receive and send.
-    values: Vec<String>,
-    scale: Option<f64>,
-}
-
-fn tile_data(m: Metric, v: &View, bits: bool) -> TileData {
-    let pct = |x: f32| format!("{:.0}%", (x * 100.0).round());
-    let last = v.last();
-    let one = |f: &dyn Fn(&Sample) -> f32, val: String| TileData {
-        series: vec![(v.s.iter().map(f).collect(), Line::Solid)],
-        values: vec![val],
-        scale: None,
-    };
-    let rates = |fs: &[(fn(&Sample) -> f64, Line)], values: Vec<String>| {
-        let peak = v.s.iter().flat_map(|s| fs.iter().map(move |(f, _)| f(s))).fold(0.0, f64::max);
-        let scale = render::nice_ceiling(peak.max(NET_FLOOR));
-        TileData {
-            series: fs.iter().map(|(f, l)| (v.s.iter().map(|s| (f(s) / scale) as f32).collect(), *l)).collect(),
-            values,
-            scale: Some(scale),
-        }
-    };
-    match m {
-        Metric::Cpu => one(&|s| s.cpu, pct(last.cpu)),
-        Metric::Memory => one(&|s| s.mem, pct(last.mem)),
-        Metric::Disk => one(&|s| s.disk.active, pct(last.disk.active)),
-        Metric::Drive(l) => one(
-            &|s| s.drive(l).map_or(0.0, |d| d.active),
-            last.drive(l).map_or_else(|| "—".into(), |d| pct(d.active)),
-        ),
-        Metric::Gpu => one(&|s| s.gpu.unwrap_or(0.0), last.gpu.map(pct).unwrap_or_else(|| "—".into())),
-        Metric::Network => rates(
-            &[(|s| s.rx, Line::Solid), (|s| s.tx, Line::Dashed)],
-            vec![format!("↓ {}", util::rate(last.rx, bits)), format!("↑ {}", util::rate(last.tx, bits))],
-        ),
-        Metric::Download => rates(&[(|s| s.rx, Line::Solid)], vec![util::rate(last.rx, bits)]),
-        Metric::Upload => rates(&[(|s| s.tx, Line::Dashed)], vec![util::rate(last.tx, bits)]),
-    }
-}
-
-/// Windows tells only administrators which app uses the network or the disk.
-fn lists_apps(m: Metric) -> bool {
-    matches!(m, Metric::Cpu | Metric::Memory | Metric::Gpu)
-}
-
-fn metric_color(m: Metric, light: bool) -> Rgb {
-    match (m, light) {
-        (Metric::Cpu, true) => Rgb(17, 125, 187),
-        (Metric::Cpu, false) => Rgb(64, 172, 240),
-        (Metric::Memory, true) => Rgb(139, 18, 174),
-        (Metric::Memory, false) => Rgb(196, 120, 240),
-        (Metric::Disk | Metric::Drive(_), true) => Rgb(77, 166, 12),
-        (Metric::Disk | Metric::Drive(_), false) => Rgb(124, 206, 72),
-        (Metric::Network | Metric::Download | Metric::Upload, true) => Rgb(167, 79, 1),
-        (Metric::Network | Metric::Download | Metric::Upload, false) => Rgb(240, 146, 56),
-        (Metric::Gpu, true) => Rgb(0, 134, 146),
-        (Metric::Gpu, false) => Rgb(70, 202, 216),
-    }
-}
-
-fn fg(light: bool) -> Rgb {
-    if light { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) }
-}
-
-fn bg(light: bool) -> Rgb {
-    if light { Rgb(243, 243, 243) } else { Rgb(32, 32, 32) }
-}
-
-// Font sizes in 96-DPI pixels.
-fn f_caption(dpi: u32) -> FontKey {
-    FontKey { px: px(11, dpi), bold: false }
-}
-fn f_value(dpi: u32) -> FontKey {
-    FontKey { px: px(12, dpi), bold: false }
-}
-fn f_net(dpi: u32) -> FontKey {
-    FontKey { px: px(12, dpi), bold: false }
-}
-fn f_overlay(dpi: u32) -> FontKey {
-    FontKey { px: px(11, dpi), bold: false }
 }
 
 /// The notification area, or on Windows 10 the clock of a secondary taskbar.
@@ -477,10 +326,10 @@ impl App {
         let p = |v| px(v, dpi);
         let st = &self.settings;
         let metrics = st.enabled();
-        let mut tiles = Vec::new();
         self.strips[i].look = display;
 
         if vertical {
+            let mut tiles = Vec::new();
             // Column: full-width graphs stacked, values drawn on the graphs.
             let w = (bar_w - p(8)).max(p(16));
             let gh = p(30);
@@ -500,93 +349,9 @@ impl App {
             return (bar_w, y - p(6) + p(4));
         }
 
-        let gw = [p(36), p(52), p(76)][graph_size as usize];
-        let gh = (bar_h - p(14)).clamp(p(16), p(34));
-        let gy = (bar_h - gh) / 2;
-        let bits = st.bits;
-        let mut x = p(6);
-        for m in metrics {
-            let mut w = 0;
-            let mut graph = None;
-            if display != Display::ValueOnly {
-                // Values written on the graph must fit inside it.
-                let gw = if display == Display::ValueOnGraph {
-                    gw.max(self.overlay_width(m, dpi, bits) + p(8))
-                } else {
-                    gw
-                };
-                graph = Some(Rect { x, y: gy, w: gw, h: gh });
-                w = gw;
-            }
-            let mut text_x = x;
-            if matches!(display, Display::GraphAndValue | Display::ValueOnly) {
-                if graph.is_some() {
-                    w += p(6);
-                }
-                text_x = x + w;
-                w += self.text_width(m, dpi, bits);
-            }
-            tiles.push(Tile {
-                metric: m,
-                rect: Rect { x, y: 0, w, h: bar_h },
-                graph,
-                text_x,
-                overlay: display == Display::ValueOnGraph,
-            });
-            x += w + p(14);
-        }
+        let (tiles, w) = view::row(&mut self.text, &mut self.widths, &metrics, (display, graph_size), bar_h, dpi, st.bits);
         self.strips[i].tiles = tiles;
-        (x - p(14) + p(6), bar_h)
-    }
-
-    /// Widest text a tile can show, so the strip keeps a steady width.
-    fn text_width(&mut self, m: Metric, dpi: u32, bits: bool) -> i32 {
-        if let Some(w) = self.widths.get(&(m, dpi, bits, false)) {
-            return *w;
-        }
-        let w = self.measure_text(m, dpi, bits);
-        self.widths.insert((m, dpi, bits, false), w);
-        w
-    }
-
-    /// Widest value drawn on top of a graph.
-    fn overlay_width(&mut self, m: Metric, dpi: u32, bits: bool) -> i32 {
-        if let Some(w) = self.widths.get(&(m, dpi, bits, true)) {
-            return *w;
-        }
-        let w = self.measure_overlay(m, dpi, bits);
-        self.widths.insert((m, dpi, bits, true), w);
-        w
-    }
-
-    fn measure_text(&mut self, m: Metric, dpi: u32, bits: bool) -> i32 {
-        let widest_rate = |t: &mut Text, prefix: &str, k: FontKey| {
-            [888e3, 888e6, 888e9]
-                .iter()
-                .map(|v| t.measure(&format!("{prefix}{}", util::rate(*v / if bits { 8.0 } else { 1.0 }, bits)), k).0)
-                .max()
-                .unwrap_or(0)
-        };
-        let cap = self.text.measure(&m.caption(), f_caption(dpi)).0;
-        let val = match m {
-            Metric::Network => return widest_rate(&mut self.text, "↓ ", f_net(dpi)),
-            Metric::Download | Metric::Upload => widest_rate(&mut self.text, "", f_value(dpi)),
-            _ => self.text.measure("100%", f_value(dpi)).0,
-        };
-        cap.max(val)
-    }
-
-    fn measure_overlay(&mut self, m: Metric, dpi: u32, bits: bool) -> i32 {
-        let k = f_overlay(dpi);
-        let prefix = if m == Metric::Network { "↓ " } else { "" };
-        match m {
-            Metric::Network | Metric::Download | Metric::Upload => [888e3, 888e6, 888e9]
-                .iter()
-                .map(|v| self.text.measure(&format!("{prefix}{}", util::rate(*v / if bits { 8.0 } else { 1.0 }, bits)), k).0)
-                .max()
-                .unwrap_or(0),
-            _ => self.text.measure("100%", k).0,
-        }
+        (w, bar_h)
     }
 
     /// Positions strip `i`; returns true if its size changed (needs repaint).
@@ -881,44 +646,7 @@ impl App {
                     c.round_rect(r.x - p(4), p(4), r.w + p(8), h - p(8), p(4) as f32, fgc, 0.09);
                 }
             }
-            let data = tile_data(t.metric, &view, st.bits);
-            let color = if st.colored { metric_color(t.metric, light) } else { fgc };
-            if let Some(g) = t.graph {
-                let series: Vec<Series> = data.series.iter().map(|(v, l)| Series { values: v, line: *l }).collect();
-                let style = GraphStyle { color, kind: Kind::from_u32(st.style), unit: dpi as f32 / 96.0 };
-                render::graph(&mut c, g.x, g.y, g.w, g.h, &series, points, view.ticks, &style);
-            }
-            if t.overlay {
-                // Values written on the graph with a halo for contrast.
-                let base = t.graph.unwrap_or(t.rect);
-                let mut y = base.y + p(2);
-                let k = f_overlay(dpi);
-                let halo = if light { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) };
-                for v in &data.values {
-                    let m = self.text.mask(v, k);
-                    c.draw_mask_halo(base.x + p(3), y, &m, fgc, halo);
-                    y += m.h - p(1);
-                }
-            } else if matches!(look, Display::GraphAndValue | Display::ValueOnly) {
-                // Caption above the value, or receive/send lines for network.
-                let mut lines: Vec<(String, FontKey, f32)> = Vec::new();
-                if t.metric == Metric::Network {
-                    for v in &data.values {
-                        lines.push((v.clone(), f_net(dpi), 1.0));
-                    }
-                } else {
-                    lines.push((t.metric.caption(), f_caption(dpi), 0.72));
-                    lines.push((data.values[0].clone(), f_value(dpi), 1.0));
-                }
-                let masks: Vec<_> = lines.iter().map(|(s, k, a)| (self.text.mask(s, *k), *a)).collect();
-                let gap = -p(2);
-                let total: i32 = masks.iter().map(|(m, _)| m.h).sum::<i32>() + gap * (masks.len() as i32 - 1);
-                let mut y = (h - total) / 2;
-                for (m, a) in &masks {
-                    c.draw_mask(t.text_x - 1, y, m, fgc, *a);
-                    y += m.h + gap;
-                }
-            }
+            view::draw_tile(&mut c, &mut self.text, t, &view, &st, look, light, dpi);
         }
         let s = &mut self.strips[i];
         if s.shown != c.px && c.present(hwnd) {
@@ -944,116 +672,14 @@ impl App {
         let strip_hwnd = strip.hwnd;
         let p = |v| px(v, dpi);
         let light = self.light;
-        let points = (self.settings.history as usize).max(60);
-        let view = self.view(points);
+        let view = self.view(view::card_points(&self.settings));
         let m = tile.metric;
-        let data = tile_data(m, &view, self.settings.bits);
-        let last = view.last();
-        let bits = self.settings.bits;
-        let color = metric_color(m, light);
-        let fgc = fg(light);
-
-        let pct = |x: f32| format!("{:.0}%", (x * 100.0).round());
-        let rows: Vec<(&str, String)> = match m {
-            Metric::Cpu => vec![(tr(t::USAGE), pct(last.cpu))],
-            Metric::Memory => vec![
-                (tr(t::IN_USE), util::gb(last.mem_used)),
-                (tr(t::AVAILABLE), util::gb(last.mem_total.saturating_sub(last.mem_used))),
-                (tr(t::TOTAL), util::gb(last.mem_total)),
-            ],
-            Metric::Disk | Metric::Drive(_) => {
-                let d = if let Metric::Drive(l) = m { last.drive(l) } else { Some(last.disk) };
-                let value = |f: &dyn Fn(Drive) -> String| d.map_or_else(|| "—".into(), f);
-                vec![
-                    (tr(t::ACTIVE_TIME), value(&|d| pct(d.active))),
-                    (tr(t::READ), value(&|d| util::rate(d.read, false))),
-                    (tr(t::WRITE), value(&|d| util::rate(d.write, false))),
-                ]
-            }
-            Metric::Network | Metric::Download | Metric::Upload => vec![
-                (tr(t::RECEIVE), util::rate(last.rx, bits)),
-                (tr(t::SEND), util::rate(last.tx, bits)),
-                (tr(t::RECEIVED_SINCE_START), bytes(view.total_rx)),
-                (tr(t::SENT_SINCE_START), bytes(view.total_tx)),
-            ],
-            Metric::Gpu => match last.gpu {
-                Some(g) => vec![(tr(t::USAGE_BUSIEST_ENGINE), pct(g))],
-                None => vec![(tr(t::GPU_UNAVAILABLE), String::new())],
-            },
-        };
-        let headline = match m {
-            Metric::Network => format!("{}  {}", data.values[0], data.values[1]),
-            _ => data.values[0].clone(),
-        };
-        let seconds = points as u32 * self.settings.interval_ms / 1000;
-        let period = fill(t::CARD_PERIOD, &[&seconds]);
-        let scale_text = match data.scale {
-            Some(s) => format!("{period} · {}", fill(t::CARD_SCALE, &[&util::rate(s, bits)])),
-            None => format!("{period} · 0–100%"),
-        };
-        let title = m.title();
-        // None: no list for this metric. Empty: not there yet.
-        let apps: Option<Vec<(String, String)>> = (lists_apps(m) && !(m == Metric::Gpu && last.gpu.is_none())).then(|| {
+        let apps = {
             let d = self.sampler.data.lock().unwrap_or_else(|e| e.into_inner());
-            let top = d.top.as_ref().filter(|t| t.metric == m).map(|t| t.apps.clone()).unwrap_or_default();
-            let value = |v: f64| if m == Metric::Memory { util::memory(v as u64) } else { format!("{:.1}%", v * 100.0) };
-            top.into_iter().map(|(name, v)| (name, value(v))).collect()
-        });
-
-        let k_title = FontKey { px: p(14), bold: false };
-        let k_row = FontKey { px: p(12), bold: false };
-        let k_small = FontKey { px: p(11), bold: false };
-        let pad = p(12);
-        let w = p(280);
-        let gh = p(84);
-        let title_m = self.text.mask(&title, k_title);
-        let head_m = self.text.mask(&headline, k_title);
-        let scale_m = self.text.mask(&scale_text, k_small);
-        let row_h = self.text.measure("Ag", k_row).1;
-        let h = pad + title_m.h + p(8) + gh + p(4) + scale_m.h + p(6) + rows.len() as i32 * (row_h + p(2)) + pad - p(2);
-        // Always the full list's height, so the card does not jump.
-        let rule_h = p(9);
-        let h = h + if apps.is_some() { rule_h + apps::TOP as i32 * (row_h + p(2)) } else { 0 };
-
-        let mut c = Canvas::new(w, h);
-        c.round_rect(0, 0, w, h, p(8) as f32, bg(light), 0.97);
-        c.round_rect_outline(0, 0, w, h, p(8) as f32, fgc, if light { 0.14 } else { 0.2 });
-        let mut y = pad;
-        c.draw_mask(pad, y, &title_m, fgc, 1.0);
-        c.draw_mask(w - pad - head_m.w, y, &head_m, color, 1.0);
-        y += title_m.h + p(8);
-        let series: Vec<Series> = data.series.iter().map(|(v, l)| Series { values: v, line: *l }).collect();
-        let kind = Kind::from_u32(self.settings.style);
-        let style = GraphStyle { color, kind, unit: dpi as f32 / 96.0 };
-        if kind != Kind::Classic {
-            // A faint baseline so a quiet graph still reads as a graph.
-            c.fill(pad, y + gh - 1, w - 2 * pad, 1, fgc, 0.12);
-        }
-        render::graph(&mut c, pad, y, w - 2 * pad, gh, &series, points, view.ticks, &style);
-        y += gh + p(4);
-        c.draw_mask(pad, y, &scale_m, fgc, 0.6);
-        y += scale_m.h + p(6);
-        for (label, value) in &rows {
-            let lm = self.text.mask(label, k_row);
-            c.draw_mask(pad, y, &lm, fgc, 0.7);
-            if !value.is_empty() {
-                let vm = self.text.mask(value, k_row);
-                c.draw_mask(w - pad - vm.w, y, &vm, fgc, 1.0);
-            }
-            y += row_h + p(2);
-        }
-        if let Some(apps) = &apps {
-            c.fill(pad, y + rule_h / 2 - p(1), w - 2 * pad, 1, fgc, 0.12);
-            y += rule_h;
-            for (name, value) in apps {
-                let vm = self.text.mask(value, k_row);
-                let name = self.shorten(name, k_row, w - 2 * pad - vm.w - p(12));
-                let nm = self.text.mask(&name, k_row);
-                c.draw_mask(pad, y, &nm, fgc, 0.7);
-                c.draw_mask(w - pad - vm.w, y, &vm, fgc, 1.0);
-                y += row_h + p(2);
-            }
-        }
+            d.top.as_ref().filter(|t| t.metric == m).map(|t| t.apps.clone()).unwrap_or_default()
+        };
+        let c = view::card(&mut self.text, m, &view, &apps, &self.settings, light, dpi, self.glass);
+        let (w, h) = (c.w, c.h);
 
         // Next to the tile, on the screen side of the taskbar.
         let sr = window_rect(strip_hwnd);
@@ -1078,21 +704,18 @@ impl App {
         unsafe {
             SetWindowPos(self.card, HWND_TOPMOST, cx, cy, w, h, SWP_NOACTIVATE);
         }
-        c.present(self.card);
+        if self.glass {
+            gdi::set_dark(self.card, !light);
+        } else {
+            c.present(self.card);
+        }
         if !self.card_visible {
             unsafe { ShowWindow(self.card, SW_SHOWNOACTIVATE) };
             self.card_visible = true;
         }
-    }
-
-    /// `text` cut off with an ellipsis if it is wider than `room`.
-    fn shorten(&mut self, text: &str, k: FontKey, room: i32) -> String {
-        if self.text.measure(text, k).0 <= room {
-            return text.to_string();
+        if self.glass {
+            c.draw(self.card);
         }
-        let mut s = text.to_string();
-        while s.pop().is_some() && self.text.measure(&format!("{s}…"), k).0 > room {}
-        s + "…"
     }
 
     /// Has the apps listed that belong on the card of the hovered tile.
@@ -1377,7 +1000,7 @@ impl App {
             sep(menu);
             add(menu, CMD_RESET_POS, tr(t::RESET_POSITION), false, false, self.strips.iter().any(|s| st.monitor(&s.monitor).order != 0));
             add(menu, CMD_TASKMGR, tr(t::OPEN_TASK_MANAGER), false, false, true);
-            add(menu, CMD_AUTOSTART, tr(t::START_WITH_WINDOWS), settings::autostart_enabled(), false, true);
+            add(menu, CMD_AUTOSTART, tr(t::START_WITH_WINDOWS), autostart::enabled(), false, true);
             sep(menu);
             add(menu, 0, concat!("Barograph ", env!("APP_VERSION")), false, false, false);
             add(menu, CMD_CHECK_UPDATES, tr(t::CHECK_FOR_UPDATES), false, false, own);
@@ -1397,7 +1020,7 @@ impl App {
                 updater::check_now(self.host as isize, CMD_EXIT);
                 return true;
             }
-            CMD_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
+            CMD_AUTOSTART => autostart::set(!autostart::enabled()),
             CMD_RESET_POS => {
                 for s in &mut self.strips {
                     st.monitor_mut(&s.monitor).order = 0;
@@ -1457,17 +1080,6 @@ impl App {
         }
         self.paint_all();
         true
-    }
-}
-
-fn bytes(b: u64) -> String {
-    let v = b as f64;
-    if v >= 1e9 {
-        format!("{:.2} {}", v / 1e9, tr(t::GB))
-    } else if v >= 1e6 {
-        format!("{:.1} {}", v / 1e6, tr(t::MB))
-    } else {
-        format!("{:.0} {}", v / 1e3, tr(t::KB))
     }
 }
 
@@ -1642,6 +1254,10 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         if msg == WM_MOUSEACTIVATE {
             return MA_NOACTIVATE as LRESULT;
         }
+        // Acrylic turns into a flat color in an inactive window, and the card is never active.
+        if msg == WM_NCACTIVATE {
+            return DefWindowProcW(hwnd, msg, 1, lp);
+        }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
@@ -1685,26 +1301,43 @@ pub fn run(startup: bool) {
             inst,
             std::ptr::null(),
         );
-        let card = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            wide(CARD_CLASS).as_ptr(),
-            wide("Barograph card").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            host,
-            std::ptr::null_mut(),
-            inst,
-            std::ptr::null(),
-        );
+        let create_card = |layered: u32| {
+            CreateWindowExW(
+                layered | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                wide(CARD_CLASS).as_ptr(),
+                wide("Barograph card").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                host,
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            )
+        };
+        let mut card = create_card(0);
+        let glass = gdi::make_glass(card);
+        if glass {
+            SendMessageW(card, WM_NCACTIVATE, 1, 0);
+        } else {
+            DestroyWindow(card);
+            card = create_card(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        }
         let settings = Settings::load();
         lang::set(&settings.language);
-        let sampler = Sampler::start(host as isize, WM_SAMPLE, settings.interval_ms, settings.counters());
+        let sampler = {
+            let to = host as isize;
+            let notify = move || {
+                PostMessageW(to as HWND, WM_SAMPLE, 0, 0);
+            };
+            Sampler::start(notify, settings.interval_ms, settings.counters())
+        };
         let app = App {
             host,
             card,
+            glass,
             card_visible: false,
             settings,
             sampler,
@@ -1713,7 +1346,7 @@ pub fn run(startup: bool) {
             locator: Locator::default(),
             protocol: Protocol::start(host as isize, WM_PROTOCOL),
             text: Text::new(),
-            widths: HashMap::new(),
+            widths: Widths::default(),
             reconciled: Instant::now(),
             light: settings::taskbar_is_light(),
             hover: None,
